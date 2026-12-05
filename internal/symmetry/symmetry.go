@@ -34,6 +34,11 @@
 //   - which rows of a head can win behind its LayerNorm: a point where a row's
 //     margin is positive, or weights of the other rows whose bound shows it
 //     never is (CanWin, derivation 10)
+//   - two runs of one recipe aligned modulo the model's symmetries: the
+//     residual stream's coordinates, each block's heads and its MLP's units
+//     by assignments, each head's values and scores by their Procrustes
+//     (Alignment, Align, Identity, derivation 11), and the assignments by
+//     the Hungarian method (Hungarian)
 //   - the numerics they need, our own: cyclic Jacobi for a symmetric matrix's
 //     eigenvalues and one-sided Jacobi for the SVD (Eigen, SVD, derivation
 //     12), and orthogonal matrices drawn from Haar measure (Haar)
