@@ -38,7 +38,9 @@ Phases 0 to 12 are done:
 - GPT-2's weights;
 - the GPU through Metal;
 - RoPE, RMSNorm, SwiGLU and small scaling laws;
-- GPT-2 fine-tuned into a chat model on OpenAssistant's conversations, and LoRA.
+- GPT-2 fine-tuned into a chat model on OpenAssistant's conversations, and LoRA;
+- a research side phase, 12c: what AdamW does along the symmetries of a GPT's heads, where the
+  loss cannot see.
 
 Next come phase 12b, the GPU's work on NVIDIA cards under Windows, and a conversation with the
 chat model, in the studio and then on the desktop. Later phases train Little Tolk, a small

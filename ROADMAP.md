@@ -137,7 +137,7 @@ byte, phase 8's M at 0.79) and conversation, which GPT-2 has none of.
 | 11 | Modern improvements *(optional)*       | RoPE, RMSNorm, SwiGLU, mini scaling laws           | ✅      |
 | 12 | Fine-tuning                            | SFT, chat format                                   | ✅      |
 | 12b | CUDA on Windows *(side phase)*        | Phase 10b's GPU work on an NVIDIA card, no cgo     | ⬜      |
-| 12c | The optimizer along the symmetries *(research side phase)* | What AdamW does where the loss cannot see; a horizontal AdamW | ⬜ |
+| 12c | The optimizer along the symmetries *(research side phase)* | What AdamW does where the loss cannot see; a horizontal AdamW | ✅ |
 | 13 | Conversation                           | Turns with the fine-tuned model, in the studio     | ⬜      |
 | 14 | A conversation on the desktop          | A panel in macOS's menu bar: WebKit, no cgo        | ⬜      |
 | 15 | Releasing a model with its app         | An `.app` with a model and its model card          | ⬜      |
@@ -1276,6 +1276,40 @@ Plan: `tasks/12c-symmetry.md` (written and reviewed 2026-12-04, while phase 12b 
 GPU quota). It needs only the Mac. Its decisions D1 to D11 were accepted as recommended on
 2026-12-04, D1 listing what planning corrected in `tasks/geometry.md` (4.3, 4.6 and 4.8).
 
+> Measured in phase 12c (2026-12-04 to 05, before phase 12b, which waits for AWS; about 3 hours
+> of experiments on the Mac):
+> - **Weight decay sets the size of a head's balance; AdamW sets its shape.** Decay alone predicts
+>   ‖D_T‖ of S's values within 5–8%. What is left is AdamW's, 18 to 20 times the finite step's
+>   part. At λ = 0 the fine-tune moved GPT-2's balances by 3·10⁻³ of their norm; gradient flow
+>   would have kept them.
+> - **Kosson's angle needs momentum's factor**, √(2ηλ)·√((1−β₁)/(1+β₁)), 0.229 of √(2ηλ). With it
+>   S27's deeper blocks follow the path within 10%, though no matrix of a pre-norm GPT is
+>   scale-invariant.
+> - **AdamW puts less of its step on the leaves than a random direction**, 6 to 37% of the
+>   isotropic share at the end of the full runs, all of it the preconditioner's.
+> - **The toy's circle.** SGD leaves the angle uniform; AdamW pins it where the hidden
+>   coordinates have equal norm at η = 0.03, and at η = 0.1 its noise turns it one way. Drift and
+>   noise from 20 runs predict the law of 1,000 seeds; the turn was derived with the user, to
+>   order η².
+> - **Our heads' basis is democratic, GPT-2's privileged, and Adam's coordinates decide.** In 63
+>   of 64 cells of our models a head's hidden coordinates are nearer equal in norm than any
+>   rotation-invariant law allows; GPT-2's heads are privileged, ρ̄ = 1.9 to 3.8. Adam run in a
+>   random basis per head carries the equal norms into that basis.
+> - **Horizontal AdamW changes nothing measurable at S27:** val within 0.0025 nats over 5 paired
+>   seeds, the same ratio and kurtosis, 4 to 6% more a step. The drift along the leaves is real,
+>   and neither the loss nor the basis depends on it.
+> - **Rounding is predictable:** the crest factors give int8's and int4's error of every matrix
+>   within half a percent, and int4 attention costs about 0.03 nats at S27.
+> - **Which tokens can win:** a row grown at the mean provably never wins; after the fine-tune
+>   `<|end|>` wins, `<|user|>` provably never does, and `<|assistant|>` is left within an
+>   interval of −0.11 to +0.016 nats.
+> - **Seeds modulo symmetry:** the symmetries alone build a barrier of 5.1 nats, which alignment
+>   removes. Between phase 8's three seeds it removes a fifth (3.9–4.0 to 3.1 nats): only C's
+>   main direction matches, the heads and units no better than noise.
+> - **Predictions first.** Sizes from closed forms held; signs and mechanisms guessed by analogy
+>   failed, the plan's privileged basis among them. `tasks/geometry.md` is corrected where the
+>   phase proved it wrong.
+
 ## Phase 13: Conversation
 
 **Concepts:** a conversation as one text in phase 12's chat template; turns, and the end of a
@@ -1526,8 +1560,9 @@ before it starts.
   RMSNorm on the queries and keys before their product, as in OLMo 2, Gemma 3 and Qwen 3), which
   lets a larger rate train stably; no biases; untied embeddings of the input and the output; a
   z-loss on the logits; WSD against the cosine; Muon on the matrices with AdamW on the rest.
-  If phase 12c ran, its horizontal AdamW is a candidate too, and Muon's part along the leaves
-  is measured as AdamW's was there.
+  Phase 12c's horizontal AdamW is a candidate too (at S27 it matched AdamW's val within 0.0025
+  nats, at 4 to 6% more a step), and Muon's part along the leaves is measured as AdamW's was
+  there, by its `Watch`.
 - The mix: the shares of Polish, English, code and LaTeX, judged by the whole suite, each
   language's bits per byte among them, not by one loss.
 - FIM: the share of documents trained in its order (Bavarian et al. train at half of them), and
