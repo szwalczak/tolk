@@ -16,6 +16,7 @@ import (
 	"tolk/internal/gpt"
 	"tolk/internal/gpt2"
 	"tolk/internal/gpt2/gpt2test"
+	"tolk/internal/gpu/gputest"
 	"tolk/internal/recipe"
 	"tolk/internal/testutil"
 	"tolk/internal/tokenizer"
@@ -139,7 +140,7 @@ func TestRunChatResume(t *testing.T) {
 		for _, onGPU := range []bool{false, true} {
 			t.Run(fmt.Sprintf("lora %d, gpu %v", lora, onGPU), func(t *testing.T) {
 				if onGPU {
-					needGPU(t)
+					gputest.Context(t)
 				}
 				chatResume(t, lora, onGPU)
 			})
@@ -346,7 +347,7 @@ func otherTokens(t *testing.T, dir string) string {
 // Skipped without GPT-2's files and cmd/tokenize -corpus oasst -gpt2's.
 func TestRealChatGPU(t *testing.T) {
 	testutil.LongExperiment(t)
-	needGPU(t)
+	gputest.Context(t)
 	for _, f := range []string{gpt2test.Path(testutil.DataDir, "gpt2"), filepath.Join(testutil.DataDir, "tokens", "oasst-gpt2-chat.oasst.tok")} {
 		if _, err := os.Stat(f); err != nil {
 			t.Skip(err)

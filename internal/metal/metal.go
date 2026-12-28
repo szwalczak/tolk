@@ -14,8 +14,7 @@
 //   - Metal: the device (this file); buffers over Go's own memory (buffer.go,
 //     D4); kernels in MSL compiled at run time into pipelines (library.go,
 //     D5); and a batch of dispatches in one command buffer (batch.go, D9,
-//     derivation 3), which a profile may cut to the dispatches of one kind
-//     (Only, step 8). Every argument is checked in Go before Metal sees it,
+//     derivation 3). Every argument is checked in Go before Metal sees it,
 //     since Metal's answer to a bad one is an abort (D2).
 //
 // Every unsafe call to the GPU lives in this package. Nothing else in the

@@ -656,7 +656,7 @@ func (s *Session) begin(on Device) (func(), error) {
 // it up once the run has ended: x's model on the CPU, with nothing to give
 // up, and on the GPU a gpu.Model over its memory, which Release gives up. It
 // returns an error for a device that is neither, and on the GPU for an MLP,
-// which has no passes there, where there is no Metal (metal.ErrUnsupported),
+// which has no passes there, where there is no GPU (gpu.ErrNoDevice),
 // and for a dropout above 0 (gpu.NewModel).
 func passes(x *recipe.Run, on Device) (trainer.Model, func(), error) {
 	switch on {

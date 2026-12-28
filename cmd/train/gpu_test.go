@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
 	"math"
 	"path/filepath"
@@ -12,26 +11,13 @@ import (
 	"tolk/internal/cli"
 	"tolk/internal/dataset"
 	"tolk/internal/gpu"
-	"tolk/internal/metal"
+	"tolk/internal/gpu/gputest"
 	"tolk/internal/recipe"
 	"tolk/internal/tensor"
 	"tolk/internal/testutil"
 	"tolk/internal/tokenizer/tokentest"
 	"tolk/internal/trainer"
 )
-
-// needGPU skips t where there is no Metal, as the tests of internal/gpu skip
-// (D3 of tasks/10b-gpu.md); any other error of gpu.New fails it.
-func needGPU(t *testing.T) {
-	t.Helper()
-	_, err := gpu.New()
-	if errors.Is(err, metal.ErrUnsupported) {
-		t.Skip(err)
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
-}
 
 // gpuConfig is smallConfig with its passes on the GPU, without dropout, which
 // the GPU does not run (D7 of tasks/10b-gpu.md).
@@ -85,7 +71,7 @@ func apart(t *testing.T, a, b []trainer.Point) float64 {
 //
 // It logs how far the CPU's log of the same recipe lies from the GPU's.
 func TestRunGPU(t *testing.T) {
-	needGPU(t)
+	gputest.Context(t)
 	dir := testutil.CorpusDir(t, abText)
 	tokentest.Files(t, dir, abText, tokensV)
 	for _, tt := range []struct {
@@ -176,7 +162,7 @@ func TestRunGPU(t *testing.T) {
 //
 // It logs how far the straight runs of the two devices lie apart.
 func TestRunGPUResume(t *testing.T) {
-	needGPU(t)
+	gputest.Context(t)
 	dir := testutil.CorpusDir(t, abText)
 	for _, layout := range []struct {
 		name, norm, act, pos, precision string
@@ -247,7 +233,7 @@ func resumeOnEither(t *testing.T, dir, norm, act, pos, precision string, kv int)
 }
 
 // TestRunGPUErrors: -gpu is refused before anything is printed: where there
-// is no Metal, with its error (D3 of tasks/10b-gpu.md), and on a GPU at a
+// is no GPU, with its error (D3 of tasks/10b-gpu.md), and on a GPU at a
 // dropout above 0, which the GPU does not run, with the error that names D7,
 // for a new run and for the checkpoint of a run with dropout.
 func TestRunGPUErrors(t *testing.T) {

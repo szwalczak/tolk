@@ -20,7 +20,7 @@ import (
 	"tolk/internal/gpt"
 	"tolk/internal/gpt2"
 	"tolk/internal/gpu"
-	"tolk/internal/metal"
+	"tolk/internal/gpu/gputest"
 	"tolk/internal/nn"
 	"tolk/internal/optim"
 	"tolk/internal/plot"
@@ -169,25 +169,10 @@ type harness struct {
 // and JSON, to write the wrapper's files; or an error, which stops the run.
 type wrapper func(x *recipe.Run, path string) (optim.Optimizer, func() error, error)
 
-// gpuContext returns the GPU's Context, or skips t where there is no Metal,
-// with its error, as the tests of internal/gpu skip (D3 of
-// tasks/10b-gpu.md); any other error of gpu.New fails t.
-func gpuContext(t *testing.T) *gpu.Context {
-	t.Helper()
-	ctx, err := gpu.New()
-	if errors.Is(err, metal.ErrUnsupported) {
-		t.Skip(err)
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
-	return ctx
-}
-
 // newHarness returns the harness of the experiment name, its files in
 // runsDir/name, on the corpus that r names in testutil.DataDir, its
-// report's lines in t's log. It skips t where there is no Metal
-// (gpuContext), and without the corpus's files, with the command that
+// report's lines in t's log. It skips t where there is no GPU
+// (gputest.Context), and without the corpus's files, with the command that
 // writes them (recipe.Load); any other error fails t. It makes the
 // directory if it is missing. Every job of the experiment must then read
 // the same corpus: the same Corpus, Vocab, Cut and TrainFrac as r.
@@ -201,7 +186,7 @@ func newHarness(t *testing.T, name string, r recipe.Recipe) *harness {
 // corpus.
 func newHarnessIn(t *testing.T, dir string, r recipe.Recipe) *harness {
 	t.Helper()
-	ctx := gpuContext(t)
+	ctx := gputest.Context(t)
 	c, err := recipe.Load(testutil.DataDir, r)
 	if errors.Is(err, fs.ErrNotExist) {
 		t.Skip(err)
@@ -522,7 +507,7 @@ func smallJob(name string, init, data uint64, eval int) job {
 //   - A job of the same name with another recipe is an error, as is a JSON
 //     file that does not parse, and neither trains.
 func TestHarness(t *testing.T) {
-	ctx := gpuContext(t)
+	ctx := gputest.Context(t)
 	c, err := recipe.Load(testutil.CorpusDir(t, smallText()), smallJob("", 1, 2, 0).Recipe)
 	if err != nil {
 		t.Fatal(err)

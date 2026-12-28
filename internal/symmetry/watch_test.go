@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"tolk/internal/gpt"
+	"tolk/internal/gpu/gputest"
 	"tolk/internal/nn"
 	"tolk/internal/optim"
 	"tolk/internal/testutil"
@@ -40,11 +41,11 @@ func logCSV(log []trainer.Point) string {
 // the weights of the run under its AdamW alone, to the bit, in two layouts
 // (tied with the table of positions, untied with RoPE), on the CPU and on
 // the GPU, whose passes read and write the CPU model's memory (skipped
-// without Metal). The logs are compared as logCSV writes them, since the
+// without a GPU). The logs are compared as logCSV writes them, since the
 // first point's NaNs are not equal to themselves. Watch's CSV holds what
 // checkWatchCSV checks.
 func TestWatchSameBits(t *testing.T) {
-	ctx := gpuOrNil(t)
+	ctx := gputest.OrNil(t)
 	for _, c := range []gpt.Config{models[0], models[3]} {
 		for _, device := range []string{"CPU", "GPU"} {
 			if device == "GPU" && ctx == nil {

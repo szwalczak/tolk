@@ -25,6 +25,7 @@ import (
 	"tolk/internal/gpt"
 	"tolk/internal/gpt2"
 	"tolk/internal/gpt2/gpt2test"
+	"tolk/internal/gpu/gputest"
 	"tolk/internal/nn"
 	"tolk/internal/optim"
 	"tolk/internal/plot"
@@ -384,7 +385,7 @@ func TestPickRate(t *testing.T) {
 
 // newFineTune returns the harness of the fine-tune's experiment name, its
 // files in checkpoints/phase12/name, on the corpus oasst as a fine-tune of
-// GPT-2 reads it (newHarnessIn): skipped without Metal or the corpus's
+// GPT-2 reads it (newHarnessIn): skipped without a GPU or the corpus's
 // files. The corpus must cut into ftBatches train batches, the epochs that
 // the jobs were written for.
 func newFineTune(t *testing.T, name string) *harness {
@@ -1239,7 +1240,7 @@ func TestBestEpoch(t *testing.T) {
 //   - A second run of the job reads it back and trains nothing.
 //   - The run with the loss on every id but the pads trains to another Val.
 func TestHarnessFineTune(t *testing.T) {
-	ctx := gpuContext(t)
+	ctx := gputest.Context(t)
 	dir := tinyChat(t, tinyConvs)
 	masked, whole := ftJob("masked", tinyTune(false)), ftJob("whole", tinyTune(true))
 	c, err := recipe.Load(dir, masked.Recipe)

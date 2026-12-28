@@ -9,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"tolk/internal/metal"
 	"tolk/internal/tensor"
 	"tolk/internal/testutil"
 )
@@ -41,6 +40,7 @@ func sweepTiles() []tile {
 type sweepProduct struct {
 	benchProduct
 	a, b, c Mat
+	out     *testBuffer // c's
 	want    []uint32
 }
 
@@ -74,27 +74,17 @@ func TestTileSweep(t *testing.T) {
 		src.WriteString(tl.instance())
 	}
 	start := time.Now()
-	lib, err := c.Device().Compile(src.String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer lib.Release()
+	lib := compileMSL(t, c, src.String())
 	t.Logf("%d tiles compiled in %v", len(tiles), time.Since(start).Round(time.Millisecond))
 
 	r := tensor.NewRNG(1)
 	ps := make([]sweepProduct, len(benchProducts))
 	for i, p := range benchProducts {
-		a, bm, dst := p.operands(t, c)
-		for _, m := range []Mat{a, bm} {
-			f := m.Buf.Floats()
-			for j := range f {
-				f[j] = float32(r.Normal())
-			}
-		}
-		b := c.Device().Begin()
+		a, bm, dst, out := p.operands(t, c, func(int) float32 { return float32(r.Normal()) })
+		b := c.Begin()
 		c.plainMatMul(b, dst, a, p.ta, bm, p.tb, 1, 0)
-		end(t, b)
-		ps[i] = sweepProduct{p, a, bm, dst, slices.Clone(dst.Buf.Uint32s())}
+		finish(t, b, out)
+		ps[i] = sweepProduct{p, a, bm, dst, out, slices.Clone(out.u)}
 	}
 
 	type row struct {
@@ -115,14 +105,14 @@ func TestTileSweep(t *testing.T) {
 			rw := row{tile: tl, each: map[string]float64{}}
 			var flops [3]float64
 			for _, p := range ps {
-				clear(p.c.Buf.Uint32s())
+				clear(p.out.u)
 				best := time.Duration(math.MaxInt64)
 				for range 5 {
-					b := c.Device().Begin()
+					b := begin(c, p.out)
 					k.matmul(b, p.c, p.a, p.ta, p.b, p.tb, 1, 0, false)
-					best = min(best, end(t, b))
+					best = min(best, finish(t, b, p.out))
 				}
-				got := p.c.Buf.Uint32s()
+				got := p.out.u
 				if i := firstDiff(got, p.want); i >= 0 {
 					t.Errorf("%v: float32 %d of C is %g, the plain kernel's %g", p.benchProduct, i,
 						math.Float32frombits(got[i]), math.Float32frombits(p.want[i]))
@@ -178,11 +168,7 @@ func TestTileSweep(t *testing.T) {
 func TestTiles(t *testing.T) {
 	c := testContext(t)
 	tiles := []tile{{8, 32, 8, 1, 4}, {24, 32, 8, 3, 2}}
-	lib, err := c.Device().Compile(matmulSrc + tiles[0].instance() + tiles[1].instance())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer lib.Release()
+	lib := compileMSL(t, c, matmulSrc+tiles[0].instance()+tiles[1].instance())
 	for _, tl := range tiles {
 		t.Run(tl.name(), func(t *testing.T) {
 			k, err := newTiled(lib, tl)
@@ -190,7 +176,7 @@ func TestTiles(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer k.release()
-			productTable(t, c, func(b *metal.Batch, dst, a Mat, ta bool, bm Mat, tb bool, alpha, beta float32) {
+			productTable(t, c, func(b *Batch, dst, a Mat, ta bool, bm Mat, tb bool, alpha, beta float32) {
 				k.matmul(b, dst, a, ta, bm, tb, alpha, beta, false)
 			})
 		})
@@ -241,12 +227,12 @@ func TestMatMulRoofline(t *testing.T) {
 	ops := make([][3]Mat, len(benchProducts))
 	for i, p := range benchProducts {
 		best[i] = math.MaxInt64
-		ops[i][0], ops[i][1], ops[i][2] = p.operands(t, c)
+		ops[i][0], ops[i][1], ops[i][2], _ = p.operands(t, c, sevens)
 	}
 	for range 2 {
 		for i, p := range benchProducts {
 			for range 5 {
-				batch := c.Device().Begin()
+				batch := c.Begin()
 				c.MatMul(batch, ops[i][2], ops[i][0], p.ta, ops[i][1], p.tb, 1, 0)
 				best[i] = min(best[i], end(t, batch))
 			}
@@ -270,11 +256,7 @@ func TestMatMulRoofline(t *testing.T) {
 func TestNewTiled(t *testing.T) {
 	c := testContext(t)
 	big, wide, ok := tile{128, 128, 64, 4, 4}, tile{48, 48, 8, 6, 6}, tile{16, 16, 8, 1, 1}
-	lib, err := c.Device().Compile(matmulSrc + big.instance() + wide.instance() + ok.instance())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer lib.Release()
+	lib := compileMSL(t, c, matmulSrc+big.instance()+wide.instance()+ok.instance())
 	for _, tt := range []struct {
 		tile tile
 		want string

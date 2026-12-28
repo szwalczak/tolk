@@ -5,7 +5,6 @@ import (
 	"math"
 	"testing"
 
-	"tolk/internal/metal"
 	"tolk/internal/tensor"
 )
 
@@ -201,16 +200,7 @@ kernel void fns(device const float *x [[buffer(0)]],
 // Each must lie within its constant, which derivation 10's bounds use.
 func TestMath(t *testing.T) {
 	c := testContext(t)
-	lib, err := c.Device().Compile(mathSrc)
-	if err != nil {
-		t.Fatal(err)
-	}
-	p, err := lib.Pipeline("fns")
-	lib.Release()
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(p.Release)
+	p := kernelMSL(t, compileMSL(t, c, mathSrc), "fns")
 	const n = 1 << 20
 	r := tensor.NewRNG(1)
 	logUniform := func(lo, hi float64) float32 { return float32(math.Exp2(lo + (hi-lo)*r.Float64())) }
@@ -255,11 +245,8 @@ func TestMath(t *testing.T) {
 	} {
 		t.Run(f.name, func(t *testing.T) {
 			m := n + len(f.extremes)
-			x, y, z := c.Device().NewBuffer(4*m), c.Device().NewBuffer(4*m), c.Device().NewBuffer(4*m)
-			for _, buf := range []*metal.Buffer{x, y, z} {
-				t.Cleanup(buf.Release)
-			}
-			xs, ys := x.Floats(), y.Floats()
+			x, y, z := newTestBuffer(t, c, m), newTestBuffer(t, c, m), newTestBuffer(t, c, m)
+			xs, ys := x.host, y.host
 			for i := range n {
 				xs[i] = f.x(i)
 				ys[i] = 1
@@ -270,13 +257,12 @@ func TestMath(t *testing.T) {
 			for i, e := range f.extremes {
 				xs[n+i], ys[n+i] = e, 1
 			}
-			b := c.Device().Begin()
+			b := begin(c, x, y)
 			g, th := line(m)
-			b.Dispatch(p, g, th, metal.Buf(x, 0, 4*m), metal.Buf(y, 0, 4*m), metal.Buf(z, 0, 4*m),
-				metal.Bytes([2]uint32{uint32(m), f.which}))
-			end(t, b)
+			b.dispatch(p, g, th, x.whole(), y.whole(), z.whole(), constants([2]uint32{uint32(m), f.which}))
+			finish(t, b, z)
 			worstUlp, at, below, flushed := 0.0, 0, 0, 0
-			for i, got := range z.Floats() {
+			for i, got := range z.host {
 				want := f.exact(float64(xs[i]), float64(ys[i]))
 				err := math.Abs(float64(got) - want)
 				if math.Abs(want) < 0x1p-126 { // flushed to zero, or not
@@ -323,30 +309,18 @@ kernel void ops(device const float *x [[buffer(0)]],
 // The column sums read and write the bits, never a float32 (sums.metal).
 func TestSubnormals(t *testing.T) {
 	c := testContext(t)
-	lib, err := c.Device().Compile(subnormalSrc)
-	if err != nil {
-		t.Fatal(err)
-	}
-	p, err := lib.Pipeline("ops")
-	lib.Release()
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(p.Release)
+	p := kernelMSL(t, compileMSL(t, c, subnormalSrc), "ops")
 	xs := []float32{0x1p-140, 0x1p-126, 0x1p-149, 1}
 	ys := []float32{0x1p-141, 0.5, 1, 0x1p-130}
 	n := len(xs)
-	x, y, z := c.Device().NewBuffer(4*n), c.Device().NewBuffer(4*n), c.Device().NewBuffer(8*n)
-	for _, buf := range []*metal.Buffer{x, y, z} {
-		t.Cleanup(buf.Release)
-	}
-	copy(x.Floats(), xs)
-	copy(y.Floats(), ys)
-	b := c.Device().Begin()
-	b.Dispatch(p, [3]int{n, 1, 1}, [3]int{1, 1, 1}, metal.Buf(x, 0, 4*n), metal.Buf(y, 0, 4*n), metal.Buf(z, 0, 8*n))
-	end(t, b)
+	x, y, z := newTestBuffer(t, c, n), newTestBuffer(t, c, n), newTestBuffer(t, c, 2*n)
+	copy(x.host, xs)
+	copy(y.host, ys)
+	b := begin(c, x, y)
+	b.dispatch(p, [3]int{n, 1, 1}, [3]int{1, 1, 1}, x.whole(), y.whole(), z.whole())
+	finish(t, b, z)
 	for i := range n {
-		sum, prod := z.Floats()[2*i], z.Floats()[2*i+1]
+		sum, prod := z.host[2*i], z.host[2*i+1]
 		cpuSum, cpuProd := xs[i]+ys[i], xs[i]*ys[i]
 		flush := func(v float32) float32 {
 			if math.Abs(float64(v)) < 0x1p-126 {

@@ -11,7 +11,7 @@ import (
 	"tolk/internal/cli"
 	"tolk/internal/gpt"
 	"tolk/internal/gpu"
-	"tolk/internal/metal"
+	"tolk/internal/gpu/gputest"
 	"tolk/internal/nn"
 	"tolk/internal/optim"
 	"tolk/internal/recipe"
@@ -23,7 +23,7 @@ import (
 // Step 2 of tasks/12c-symmetry.md on the checkpoints of phases 8, 11 and 12
 // (D6): what AdamW's next step puts along the leaf through each pair. The
 // step is the run's own, taken again from the checkpoint by TrainAndReport
-// with one step more, on the GPU where there is Metal: the batch, the clipping
+// with one step more, on the GPU where there is one: the batch, the clipping
 // and the moments of the run, measured by a probe in the place of its Adam,
 // which moves no weight. TestOrbitPredictions logs what step 2's Results
 // predict from the moments alone, TestOrbitShare what the orbit measures.
@@ -117,7 +117,7 @@ type probed struct {
 // probeCheckpoint returns c's next step measured, or skips t without the
 // checkpoint or its corpus. It resumes the run, puts a probe in the place of
 // its Adam, and trains one step more by TrainAndReport into io.Discard: its
-// passes on the GPU where there is Metal (as cmd/train -gpu), its val and
+// passes on the GPU where there is one (as cmd/train -gpu), its val and
 // train sample cut to one position, or one batch, since the point after the
 // step is scored and nothing here reads it. It fails t for a run at dropout
 // > 0, where a mask on a head's output breaks the symmetry (derivation 1).
@@ -134,12 +134,7 @@ func probeCheckpoint(t *testing.T, c ckptCase) probed {
 		t.Fatalf("%s: dropout %v, want 0: a mask on a head's output breaks the symmetry", c.name, x.Recipe.Dropout)
 	}
 	m := x.Model.(*gpt.Model)
-	switch ctx, err := gpu.New(); {
-	case errors.Is(err, metal.ErrUnsupported):
-		t.Logf("%s: %v: the step's passes on the CPU", c.name, err)
-	case err != nil:
-		t.Fatal(err)
-	default:
+	if ctx := gputest.OrNil(t); ctx != nil { // else the step's passes on the CPU
 		g, err := gpu.NewModel(ctx, m)
 		if err != nil {
 			t.Fatal(err)

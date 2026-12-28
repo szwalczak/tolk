@@ -489,8 +489,8 @@ func startBase(dir string, r recipe.Recipe, set map[string]bool) (recipe.Recipe,
 // and run's last lines read them. Everything else keeps the gpt.Model, which
 // computes on the same numbers: the optimizer, the samples, the prompts'
 // continuations and the checkpoints. It returns the GPU's model, which the
-// caller releases at the end. Its error is gpu.New's, metal.ErrUnsupported
-// where there is no Metal (D3), or NewModel's, for a dropout above 0 (D7).
+// caller releases at the end. Its error is gpu.New's, gpu.ErrNoDevice
+// where there is no GPU (D3), or NewModel's, for a dropout above 0 (D7).
 // NewModel takes RMSNorm, SwiGLU and RoPE (step 7 of tasks/11-modern.md).
 func onGPU(x *recipe.Run) (*gpu.Model, error) {
 	ctx, err := gpu.New()

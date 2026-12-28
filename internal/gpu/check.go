@@ -3,12 +3,10 @@ package gpu
 import (
 	"fmt"
 	"math"
-
-	"tolk/internal/metal"
 )
 
 // The checks of step 5's kernels, which read and write dense matrices: each
-// panics before Metal sees its operand (D2), naming it, as MatMul's checks
+// panics before the device sees its operand (D2), naming it, as MatMul's checks
 // do.
 
 // dense checks that m is one dense rows×cols matrix in its buffer: a Mat
@@ -27,7 +25,7 @@ func dense(what string, m Mat, rows, cols int) {
 
 // arg is the dense m, which has an entry, as a kernel's argument: its
 // Rows·Cols float32s from Off.
-func arg(m Mat) metal.Arg { return metal.Buf(m.Buf, 4*m.Off, 4*m.Rows*m.Cols) }
+func arg(m Mat) argument { return rangeOf(m.Buf, 4*m.Off, 4*m.Rows*m.Cols) }
 
 // overlap says whether the dense a and b share a float32. A matrix with no
 // entry shares none.
@@ -80,14 +78,18 @@ func apartOrSame(outName string, out Mat, inName string, in Mat) {
 // indices checks that idx is a dense 1×n matrix of uint32s, each below
 // limit, and returns them. The kernel reads them as an index into another
 // operand, so one past it would read or write past that operand with no
-// error (D13). They are read from the buffer when the call records: the CPU
-// writes them before, and must not change them until the batch ends.
-func indices(what string, idx Mat, n, limit int) []uint32 {
+// error (D13). They are the ones that the batch b uploaded there, read from
+// the host's side of the upload, since the host may not see the device's; an
+// idx that b has not uploaded whole panics.
+func indices(b *Batch, what string, idx Mat, n, limit int) []uint32 {
 	dense(what, idx, 1, n)
 	if n == 0 {
 		return nil
 	}
-	v := idx.Buf.Uint32s()[idx.Off : idx.Off+n]
+	v, ok := b.uploaded(idx)
+	if !ok {
+		panic(fmt.Sprintf("gpu: %s holds indices that the batch did not upload whole: %v", what, idx))
+	}
 	for k, x := range v {
 		if int(x) >= limit {
 			panic(fmt.Sprintf("gpu: %s holds %d at %d, want below %d", what, x, k, limit))

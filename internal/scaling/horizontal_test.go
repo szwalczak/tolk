@@ -16,6 +16,7 @@ import (
 
 	"tolk/internal/gpt"
 	"tolk/internal/gpu"
+	"tolk/internal/gpu/gputest"
 	"tolk/internal/nn"
 	"tolk/internal/optim"
 	"tolk/internal/plot"
@@ -683,7 +684,7 @@ func horizQuant(t *testing.T, by map[string][]armRun) {
 // were. A second call of a job trains nothing. horizReport runs on the small
 // runs.
 func TestHorizontalHarness(t *testing.T) {
-	ctx := gpuContext(t)
+	ctx := gputest.Context(t)
 	dir := testutil.CorpusDir(t, smallText())
 	plainJob := smallJob("plain", 1, 2, 0)
 	c, err := recipe.Load(dir, plainJob.Recipe)

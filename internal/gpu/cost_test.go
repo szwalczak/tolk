@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"tolk/internal/metal"
 	"tolk/internal/tensor"
 	"tolk/internal/testutil"
 )
@@ -21,7 +20,7 @@ type stepKernel struct {
 	count      int
 	specs      []spec
 	prep       func(a *arena, r *tensor.RNG)
-	rec        func(c *Context, b *metal.Batch, m []Mat)
+	rec        func(c *Context, b *Batch, m []Mat)
 	sums, part bool
 }
 
@@ -40,32 +39,32 @@ func passKernels(layers, b, t, d, heads, v, rows int, backward bool) []stepKerne
 	}
 	bias := func(name string, cols int) stepKernel {
 		return stepKernel{name: "bias " + name, count: l, specs: []spec{{n, cols, true}, {1, cols, false}},
-			rec: func(c *Context, bt *metal.Batch, m []Mat) { c.AddBias(bt, m[0], m[1]) }}
+			rec: func(c *Context, bt *Batch, m []Mat) { c.AddBias(bt, m[0], m[1]) }}
 	}
 	colSums := func(name string, cols int) stepKernel {
 		return stepKernel{name: "db " + name, count: l, specs: []spec{{n, cols, false}, {1, cols, true}}, sums: true,
-			rec: func(c *Context, bt *metal.Batch, m []Mat) { c.ColSums(bt, m[1], m[0]) }}
+			rec: func(c *Context, bt *Batch, m []Mat) { c.ColSums(bt, m[1], m[0]) }}
 	}
 	ks := []stepKernel{
 		{name: "embed", count: 1, specs: []spec{{1, n, false}, {v, d, false}, {t, d, false}, {n, d, true}}, prep: ids(0, v),
-			rec: func(c *Context, bt *metal.Batch, m []Mat) { c.Embed(bt, m[3], m[0], m[1], m[2], t) }},
+			rec: func(c *Context, bt *Batch, m []Mat) { c.Embed(bt, m[3], m[0], m[1], m[2], t) }},
 		{name: "layernorm", count: 2*l + 1, specs: []spec{{n, d, false}, {1, d, false}, {1, d, false}, {n, d, true}, {n, d, true}, {1, n, true}},
-			rec: func(c *Context, bt *metal.Batch, m []Mat) { c.LayerNorm(bt, m[3], m[4], m[5], m[0], m[1], m[2]) }},
+			rec: func(c *Context, bt *Batch, m []Mat) { c.LayerNorm(bt, m[3], m[4], m[5], m[0], m[1], m[2]) }},
 		bias("Proj", 3*d), bias("Out", d), bias("Fc1", 4*d), bias("Fc2", d),
 		{name: "softmax", count: l, specs: []spec{{b * heads * t, t, true}},
-			rec: func(c *Context, bt *metal.Batch, m []Mat) { c.Softmax(bt, m[0]) }},
+			rec: func(c *Context, bt *Batch, m []Mat) { c.Softmax(bt, m[0]) }},
 		{name: "add", count: 2 * l, specs: []spec{{n, d, false}, {n, d, false}, {n, d, true}},
-			rec: func(c *Context, bt *metal.Batch, m []Mat) { c.Add(bt, m[2], m[0], m[1]) }},
+			rec: func(c *Context, bt *Batch, m []Mat) { c.Add(bt, m[2], m[0], m[1]) }},
 		{name: "gelu", count: l, specs: []spec{{n, 4 * d, false}, {n, 4 * d, true}},
-			rec: func(c *Context, bt *metal.Batch, m []Mat) { c.GELU(bt, m[1], m[0]) }},
+			rec: func(c *Context, bt *Batch, m []Mat) { c.GELU(bt, m[1], m[0]) }},
 	}
 	if rows < n {
 		ks = append(ks, stepKernel{name: "gather", count: 1, specs: []spec{{n, d, false}, {1, rows, false}, {rows, d, true}}, prep: ids(1, n),
-			rec: func(c *Context, bt *metal.Batch, m []Mat) { c.Gather(bt, m[2], m[0], m[1]) }})
+			rec: func(c *Context, bt *Batch, m []Mat) { c.Gather(bt, m[2], m[0], m[1]) }})
 	}
 	if !backward {
 		return append(ks, stepKernel{name: "cross-entropy", count: 1, specs: []spec{{rows, v, false}, {1, rows, false}, {1, rows, true}}, prep: ids(1, v),
-			rec: func(c *Context, bt *metal.Batch, m []Mat) { c.CrossEntropy(bt, m[2], m[0], m[1]) }})
+			rec: func(c *Context, bt *Batch, m []Mat) { c.CrossEntropy(bt, m[2], m[0], m[1]) }})
 	}
 	scatter := func(name string, keys, limit int) stepKernel {
 		return stepKernel{name: name, count: 1, specs: []spec{{n, d, false}, {1, 2 * n, false}, {limit, d, true}},
@@ -79,26 +78,26 @@ func passKernels(layers, b, t, d, heads, v, rows int, backward bool) []stepKerne
 				}
 				SortRows(a.u(1), k, limit)
 			},
-			rec: func(c *Context, bt *metal.Batch, m []Mat) { c.ScatterAdd(bt, m[2], m[0], m[1]) }}
+			rec: func(c *Context, bt *Batch, m []Mat) { c.ScatterAdd(bt, m[2], m[0], m[1]) }}
 	}
 	return append(ks,
 		stepKernel{name: "cross-entropy and dz", count: 1, specs: []spec{{rows, v, true}, {1, rows, false}, {1, rows, false}, {1, rows, true}}, prep: ids(1, v),
-			rec: func(c *Context, bt *metal.Batch, m []Mat) { c.CrossEntropyGrad(bt, m[3], m[0], m[0], m[1], m[2]) }},
+			rec: func(c *Context, bt *Batch, m []Mat) { c.CrossEntropyGrad(bt, m[3], m[0], m[0], m[1], m[2]) }},
 		stepKernel{name: "layernorm backward", count: 2*l + 1,
 			specs: []spec{{n, d, false}, {n, d, false}, {1, n, false}, {1, d, false}, {n, d, true}, {1, d, true}, {1, d, true}},
-			rec: func(c *Context, bt *metal.Batch, m []Mat) {
+			rec: func(c *Context, bt *Batch, m []Mat) {
 				c.LayerNormBackward(bt, m[4], m[5], m[6], m[0], m[1], m[2], m[3])
 			}},
 		stepKernel{name: "  its dγ and dβ", count: 2*l + 1, specs: []spec{{n, d, false}, {n, d, false}, {1, d, true}, {1, d, true}},
 			sums: true, part: true,
-			rec: func(c *Context, bt *metal.Batch, m []Mat) { c.ColDots(bt, m[2], m[0], m[1]); c.ColSums(bt, m[3], m[0]) }},
+			rec: func(c *Context, bt *Batch, m []Mat) { c.ColDots(bt, m[2], m[0], m[1]); c.ColSums(bt, m[3], m[0]) }},
 		colSums("Proj", 3*d), colSums("Out", d), colSums("Fc1", 4*d), colSums("Fc2", d),
 		stepKernel{name: "gelu backward", count: l, specs: []spec{{n, 4 * d, false}, {n, 4 * d, false}, {n, 4 * d, true}},
-			rec: func(c *Context, bt *metal.Batch, m []Mat) { c.GELUBackward(bt, m[2], m[0], m[1]) }},
+			rec: func(c *Context, bt *Batch, m []Mat) { c.GELUBackward(bt, m[2], m[0], m[1]) }},
 		stepKernel{name: "softmax backward", count: l, specs: []spec{{b * heads * t, t, true}, {b * heads * t, t, false}},
-			rec: func(c *Context, bt *metal.Batch, m []Mat) { c.SoftmaxBackward(bt, m[0], m[1]) }},
+			rec: func(c *Context, bt *Batch, m []Mat) { c.SoftmaxBackward(bt, m[0], m[1]) }},
 		stepKernel{name: "add backward", count: 2 * l, specs: []spec{{n, d, false}, {n, d, false}, {n, d, true}},
-			rec: func(c *Context, bt *metal.Batch, m []Mat) { c.Add(bt, m[2], m[0], m[1]) }},
+			rec: func(c *Context, bt *Batch, m []Mat) { c.Add(bt, m[2], m[0], m[1]) }},
 		scatter("scatter dC", v, v), scatter("scatter dP", t, t),
 	)
 }
@@ -138,9 +137,9 @@ func TestKernelCost(t *testing.T) {
 				}
 				best := time.Duration(math.MaxInt64)
 				for range 6 {
-					b := c.Device().Begin()
+					b := begin(c, a.mem)
 					k.rec(c, b, a.mats)
-					best = min(best, end(t, b))
+					best = min(best, finish(t, b, a.mem))
 				}
 				pass := best * time.Duration(k.count)
 				if !k.part {
@@ -161,9 +160,9 @@ func TestKernelCost(t *testing.T) {
 				a.normal(0, tensor.NewRNG(2), 1)
 				best := time.Duration(math.MaxInt64)
 				for range 6 {
-					b := c.Device().Begin()
+					b := begin(c, a.mem)
 					c.ColSums(b, a.mats[1], a.mats[0])
-					best = min(best, end(t, b))
+					best = min(best, finish(t, b, a.mem))
 				}
 				fmt.Fprintf(&log, "\nthe pass's %d columns summed in one dispatch: %v", cols, best)
 			}

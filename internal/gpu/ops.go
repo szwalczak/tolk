@@ -2,8 +2,6 @@ package gpu
 
 import (
 	"fmt"
-
-	"tolk/internal/metal"
 )
 
 // The ops of one entry at a time (step 5), each a thread an entry of its
@@ -18,7 +16,7 @@ import (
 // where no subnormal arises, which the GPU flushes to zero (gpu.go).
 // x, y and z have one shape; z may be x or y itself, and shares no other
 // float32 with them. Nothing is recorded for no entry.
-func (c *Context) Add(b *metal.Batch, z, x, y Mat) {
+func (c *Context) Add(b *Batch, z, x, y Mat) {
 	dense("x", x, z.Rows, z.Cols)
 	dense("y", y, z.Rows, z.Cols)
 	dense("z", z, z.Rows, z.Cols)
@@ -29,7 +27,7 @@ func (c *Context) Add(b *metal.Batch, z, x, y Mat) {
 	apartOrSame("z", z, "x", x)
 	apartOrSame("z", z, "y", y)
 	g, t := line(n)
-	b.Dispatch(c.add, g, t, arg(x), arg(y), arg(z), metal.Bytes(uint32(n)))
+	b.dispatch(c.add, g, t, arg(x), arg(y), arg(z), constants(uint32(n)))
 }
 
 // biasParams is the MSL struct BiasParams of ops.metal.
@@ -39,7 +37,7 @@ type biasParams struct{ N, Cols uint32 }
 // (rows×cols), in place, as nn.Linear's Forward adds it after X·W, one
 // float32 addition an entry: so MatMul and AddBias give nn.Linear's Y to the
 // bit, where no subnormal arises. bias shares no float32 with y.
-func (c *Context) AddBias(b *metal.Batch, y, bias Mat) {
+func (c *Context) AddBias(b *Batch, y, bias Mat) {
 	dense("y", y, y.Rows, y.Cols)
 	dense("bias", bias, 1, y.Cols)
 	n := y.Rows * y.Cols
@@ -48,7 +46,7 @@ func (c *Context) AddBias(b *metal.Batch, y, bias Mat) {
 	}
 	apart("y", y, "bias", bias)
 	g, t := line(n)
-	b.Dispatch(c.addBias, g, t, arg(y), arg(bias), metal.Bytes(biasParams{uint32(n), uint32(y.Cols)}))
+	b.dispatch(c.addBias, g, t, arg(y), arg(bias), constants(biasParams{uint32(n), uint32(y.Cols)}))
 }
 
 // GELU records y = g(x), entry by entry, GPT-2's activation in its tanh form
@@ -61,7 +59,7 @@ func (c *Context) AddBias(b *metal.Batch, y, bias Mat) {
 // differ by roundings: each entry lies within derivation 10's bound of
 // nn.GELU's, which carries tanh's error, measured in ulp (TestMath), and one
 // rounding an operation through those operations. y may be x itself.
-func (c *Context) GELU(b *metal.Batch, y, x Mat) {
+func (c *Context) GELU(b *Batch, y, x Mat) {
 	dense("x", x, y.Rows, y.Cols)
 	dense("y", y, y.Rows, y.Cols)
 	n := y.Rows * y.Cols
@@ -70,7 +68,7 @@ func (c *Context) GELU(b *metal.Batch, y, x Mat) {
 	}
 	apartOrSame("y", y, "x", x)
 	g, t := line(n)
-	b.Dispatch(c.gelu, g, t, arg(x), arg(y), metal.Bytes(uint32(n)))
+	b.dispatch(c.gelu, g, t, arg(x), arg(y), constants(uint32(n)))
 }
 
 // GELUBackward records dx = dy ⊙ g′(x) for GELU's input x, entry by entry
@@ -81,7 +79,7 @@ func (c *Context) GELU(b *metal.Batch, y, x Mat) {
 // in float32, within derivation 10's bound of nn.GELU's, as GELU is.
 // (1 − t)·(1 + t) is the CPU's 1 − t², whose factors keep their bits where
 // t nears ±1. dx may be dy or x itself.
-func (c *Context) GELUBackward(b *metal.Batch, dx, dy, x Mat) {
+func (c *Context) GELUBackward(b *Batch, dx, dy, x Mat) {
 	dense("dy", dy, dx.Rows, dx.Cols)
 	dense("x", x, dx.Rows, dx.Cols)
 	dense("dx", dx, dx.Rows, dx.Cols)
@@ -92,7 +90,7 @@ func (c *Context) GELUBackward(b *metal.Batch, dx, dy, x Mat) {
 	apartOrSame("dx", dx, "dy", dy)
 	apartOrSame("dx", dx, "x", x)
 	g, t := line(n)
-	b.Dispatch(c.geluBackward, g, t, arg(dy), arg(x), arg(dx), metal.Bytes(uint32(n)))
+	b.dispatch(c.geluBackward, g, t, arg(dy), arg(x), arg(dx), constants(uint32(n)))
 }
 
 // embedParams is the MSL struct EmbedParams of ops.metal.
@@ -111,7 +109,7 @@ type embedParams struct{ N, D, T uint32 }
 // It panics, beside the checks of dense and apart, unless 1 ≤ t ≤ T, n is a
 // whole number of windows, and every id is below V: an id past the table
 // would read past it (indices).
-func (c *Context) Embed(b *metal.Batch, e, ids, tok, pos Mat, t int) {
+func (c *Context) Embed(b *Batch, e, ids, tok, pos Mat, t int) {
 	n, d := e.Rows, e.Cols
 	dense("e", e, n, d)
 	dense("tok", tok, tok.Rows, d)
@@ -119,13 +117,13 @@ func (c *Context) Embed(b *metal.Batch, e, ids, tok, pos Mat, t int) {
 	if t < 1 || t > pos.Rows || n%t != 0 {
 		panic(fmt.Sprintf("gpu: Embed of %d rows in windows of t = %d, want 1 ≤ t ≤ %d and whole windows", n, t, pos.Rows))
 	}
-	indices("ids", ids, n, tok.Rows)
+	indices(b, "ids", ids, n, tok.Rows)
 	if n*d == 0 {
 		return
 	}
 	apartAll([]named{{"e", e}}, []named{{"ids", ids}, {"tok", tok}, {"pos", pos}})
 	g, th := line(n * d)
-	b.Dispatch(c.embed, g, th, arg(ids), arg(tok), arg(pos), arg(e), metal.Bytes(embedParams{uint32(n), uint32(d), uint32(t)}))
+	b.dispatch(c.embed, g, th, arg(ids), arg(tok), arg(pos), arg(e), constants(embedParams{uint32(n), uint32(d), uint32(t)}))
 }
 
 // gatherParams is the MSL struct GatherParams of ops.metal.
@@ -136,18 +134,18 @@ type gatherParams struct{ N, D uint32 }
 // repeat: the rows that LogitsAt sends through the head (gpt.Model's pick).
 // A copy of the bits keeps them, subnormals and NaNs included. dst shares no
 // float32 with the others, and a row past src panics (indices).
-func (c *Context) Gather(b *metal.Batch, dst, src, rows Mat) {
+func (c *Context) Gather(b *Batch, dst, src, rows Mat) {
 	n, d := dst.Rows, dst.Cols
 	dense("dst", dst, n, d)
 	dense("src", src, src.Rows, d)
-	indices("rows", rows, n, src.Rows)
+	indices(b, "rows", rows, n, src.Rows)
 	if n*d == 0 {
 		return
 	}
 	apart("dst", dst, "src", src)
 	apart("dst", dst, "rows", rows)
 	g, t := line(n * d)
-	b.Dispatch(c.gather, g, t, arg(src), arg(rows), arg(dst), metal.Bytes(gatherParams{uint32(n), uint32(d)}))
+	b.dispatch(c.gather, g, t, arg(src), arg(rows), arg(dst), constants(gatherParams{uint32(n), uint32(d)}))
 }
 
 // swigluParams is the MSL struct SwiGLUParams of ops.metal.
@@ -165,7 +163,7 @@ type swigluParams struct{ N, H uint32 }
 // error, measured in ulp (TestMath). a = +∞ gives +∞·b and a = −∞ NaN, as on
 // the CPU. y shares no float32 with x: SwiGLU halves each row, so it cannot
 // work in place.
-func (c *Context) SwiGLU(b *metal.Batch, y, x Mat) {
+func (c *Context) SwiGLU(b *Batch, y, x Mat) {
 	n, h := y.Rows, y.Cols
 	dense("x", x, n, 2*h)
 	dense("y", y, n, h)
@@ -174,7 +172,7 @@ func (c *Context) SwiGLU(b *metal.Batch, y, x Mat) {
 	}
 	apart("y", y, "x", x)
 	g, t := line(n * h)
-	b.Dispatch(c.swiglu, g, t, arg(x), arg(y), metal.Bytes(swigluParams{uint32(n * h), uint32(h)}))
+	b.dispatch(c.swiglu, g, t, arg(x), arg(y), constants(swigluParams{uint32(n * h), uint32(h)}))
 }
 
 // SwiGLUBackward records nn.SwiGLU's Backward: for dy (n×h), the gradient
@@ -186,7 +184,7 @@ func (c *Context) SwiGLU(b *metal.Batch, y, x Mat) {
 // in float32, with σ and 1 − σ each a quotient (sigmoids), within derivation
 // 10 of tasks/11-modern.md's bound of nn.SwiGLU's. dx may be x itself, which
 // a pass of training no longer needs; it shares no float32 with dy.
-func (c *Context) SwiGLUBackward(b *metal.Batch, dx, dy, x Mat) {
+func (c *Context) SwiGLUBackward(b *Batch, dx, dy, x Mat) {
 	n, h := dy.Rows, dy.Cols
 	dense("dy", dy, n, h)
 	dense("x", x, n, 2*h)
@@ -197,7 +195,7 @@ func (c *Context) SwiGLUBackward(b *metal.Batch, dx, dy, x Mat) {
 	apart("dx", dx, "dy", dy)
 	apartOrSame("dx", dx, "x", x)
 	g, t := line(n * h)
-	b.Dispatch(c.swigluBackward, g, t, arg(dy), arg(x), arg(dx), metal.Bytes(swigluParams{uint32(n * h), uint32(h)}))
+	b.dispatch(c.swigluBackward, g, t, arg(dy), arg(x), arg(dx), constants(swigluParams{uint32(n * h), uint32(h)}))
 }
 
 // rotaryParams is the MSL struct RotaryParams of ops.metal.
@@ -225,7 +223,7 @@ type rotaryParams struct {
 //
 // It panics, beside the checks of dense and apart, unless cols is a multiple
 // of d_h from d_h to w, 1 ≤ t ≤ T, and n is a whole number of windows of t.
-func (c *Context) Rotary(b *metal.Batch, z Mat, cols, t int, cos, sin Mat) {
+func (c *Context) Rotary(b *Batch, z Mat, cols, t int, cos, sin Mat) {
 	c.turn(b, "Rotary", z, cols, t, cos, sin, 1)
 }
 
@@ -234,13 +232,13 @@ func (c *Context) Rotary(b *metal.Batch, z Mat, cols, t int, cos, sin Mat) {
 // Rotary read given that of what it wrote (dX = R_(−p)·dX′). The sign of
 // every sin flips, which is exact, so each entry lies within Rotary's bound
 // of nn.Rotary's Backward. Panics as Rotary does.
-func (c *Context) RotaryBackward(b *metal.Batch, dz Mat, cols, t int, cos, sin Mat) {
+func (c *Context) RotaryBackward(b *Batch, dz Mat, cols, t int, cos, sin Mat) {
 	c.turn(b, "RotaryBackward", dz, cols, t, cos, sin, -1)
 }
 
 // turn is Rotary at sign = 1 and RotaryBackward at sign = −1, the sign of
 // every sin; pass names the method in a panic.
-func (c *Context) turn(b *metal.Batch, pass string, z Mat, cols, t int, cos, sin Mat, sign float32) {
+func (c *Context) turn(b *Batch, pass string, z Mat, cols, t int, cos, sin Mat, sign float32) {
 	n, w, half := z.Rows, z.Cols, cos.Cols
 	dense("z", z, n, w)
 	dense("cos", cos, cos.Rows, half)
@@ -258,6 +256,6 @@ func (c *Context) turn(b *metal.Batch, pass string, z Mat, cols, t int, cos, sin
 	apart("z", z, "sin", sin)
 	pairs := n * cols / 2
 	g, th := line(pairs)
-	b.Dispatch(c.rotary, g, th, arg(z), arg(cos), arg(sin),
-		metal.Bytes(rotaryParams{uint32(pairs), uint32(w), uint32(cols), uint32(half), uint32(t), sign}))
+	b.dispatch(c.rotary, g, th, arg(z), arg(cos), arg(sin),
+		constants(rotaryParams{uint32(pairs), uint32(w), uint32(cols), uint32(half), uint32(t), sign}))
 }

@@ -134,7 +134,7 @@ func TestGPT2StepLine(t *testing.T) {
 // since the peak resident size is the process's and never comes down
 // (testutil.MaxRSS): the test runs its own binary once a shape, which takes
 // a step that grows the buffers and then steps for at least 10 s, and prints
-// its parts, its peak, and the device's buffers (metal.Device.Allocated). It
+// its parts, its peak, and the device's buffers (device.Allocated). It
 // is a test and not a Go benchmark for that reason: a benchmark's loop runs
 // in one process.
 //
@@ -167,7 +167,7 @@ func TestGPT2Step(t *testing.T) {
 		return
 	}
 	testutil.LongExperiment(t)
-	ctx := testContext(t) // skips without Metal, before any child runs
+	ctx := testContext(t) // skips without a GPU, before any child runs
 	var runs []gpt2StepRun
 	for _, tt := range gpt2StepTs {
 		for _, ids := range gpt2StepIDs {
@@ -180,7 +180,7 @@ func TestGPT2Step(t *testing.T) {
 			runs = append(runs, gpt2StepSpawn(t, tt, b, false))
 		}
 	}
-	gpt2StepReport(t, runs, ctx.Device().MaxWorkingSet())
+	gpt2StepReport(t, runs, ctx.dev.MaxWorkingSet())
 }
 
 // gpt2StepSpawn runs the child of the shape t, b, a fine-tune's step if
@@ -220,7 +220,7 @@ func gpt2StepOf(t *testing.T, shape string) {
 		st = newStepper(t, ctx, gpt2At(tt), b, true)
 	}
 	p := measure(st, 10*time.Second)
-	fmt.Print(gpt2StepRun{t: tt, b: b, p: p, peak: testutil.MaxRSS(t), alloc: int64(ctx.Device().Allocated())}.line())
+	fmt.Print(gpt2StepRun{t: tt, b: b, p: p, peak: testutil.MaxRSS(t), alloc: int64(ctx.dev.Allocated())}.line())
 }
 
 // gpt2StepReport logs TestGPT2Step's table, the lines through its memory,
@@ -311,7 +311,7 @@ func paddedStepper(tb testing.TB, ctx *Context, t, b int) stepper {
 //	LLM_LONG=1 go test -v -run 'TestGPT2PaddedStep$' ./internal/gpu
 func TestGPT2PaddedStep(t *testing.T) {
 	testutil.LongExperiment(t)
-	testContext(t) // skips without Metal, before any child runs
+	testContext(t) // skips without a GPU, before any child runs
 	var log strings.Builder
 	fmt.Fprintf(&log, "%5s %3s | %8s %6s %8s %7s %6s | %8s %6s %8s %7s %6s | %6s\n",
 		"t", "B", "step", "ids/s", "LossGrad", "GPU", "memory", "step", "ids/s", "padded", "GPU", "memory", "ratio")

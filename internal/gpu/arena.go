@@ -1,9 +1,9 @@
 package gpu
 
 import (
+	"slices"
+
 	"tolk/internal/gpt"
-	"tolk/internal/metal"
-	"tolk/internal/tensor"
 )
 
 // The arena: the matrices of a pass of the Model, one after another in one
@@ -11,20 +11,41 @@ import (
 // evaluation the blocks share one layer of them; in training each keeps its
 // own, with the backward pass's (layout).
 
-// put writes the indices xs, each in [0, 2³²), as the uint32s of the 1×n
-// matrix m.
-func put(m Mat, xs []int) {
-	u := m.uint32s()
-	for i, x := range xs {
-		u[i] = uint32(x)
-	}
+// staged is the host's side of a pass, kept from one pass to the next: the
+// numbers that it uploads into its acts of the same names, and what it
+// downloads, where the host does not see the arena (results).
+type staged struct {
+	ids, rows, targets, orderC, orderP []uint32
+	coef                               []float32
+	loss, z                            []float32
 }
 
-// floats is the float32s of the dense m, a view of its buffer.
-func (m Mat) floats() []float32 { return m.Buf.Floats()[m.Off : m.Off+m.Rows*m.Cols] }
+// appendIDs appends the ids or the indices xs, each in [0, 2³²), to dst as
+// uint32s.
+func appendIDs[I uint16 | int](dst []uint32, xs []I) []uint32 {
+	for _, x := range xs {
+		dst = append(dst, uint32(x))
+	}
+	return dst
+}
 
-// uint32s is the uint32s of the dense m, over the same memory as floats.
-func (m Mat) uint32s() []uint32 { return m.Buf.Uint32s()[m.Off : m.Off+m.Rows*m.Cols] }
+// resize returns s at the length n, its numbers unspecified, in s's memory if
+// it holds them.
+func resize[E any](s []E, n int) []E { return slices.Grow(s[:0], n)[:n] }
+
+// results returns the float32s of the dense m as the batch b leaves them,
+// valid from b's End: m's own memory where the host sees it, and otherwise
+// *host, grown to hold them, which b downloads them into. It comes after b's
+// last dispatch.
+func (b *Batch) results(m Mat, host *[]float32) []float32 {
+	n := m.Rows * m.Cols
+	if v := m.Buf.mem.view(); v != nil {
+		return v[m.Off:][:n:n]
+	}
+	*host = resize(*host, n)
+	b.Download(*host, m)
+	return *host
+}
 
 // acts are the matrices of a pass of n rows in windows of t, k of them
 // through the head, in the model's arena (layout). ids, rows, targets and
@@ -84,7 +105,7 @@ const lineFloats = 32
 // of Out's are one matrix in evaluation, where each is read before the other
 // writes it, and two of each block's own in training, which dB reads, with
 // one dU that each Linear's backward uses in turn.
-func (g *Model) layout(buf *metal.Buffer, n, t, k int, train bool) (acts, int) {
+func (g *Model) layout(buf *Buffer, n, t, k int, train bool) (acts, int) {
 	c := g.m.Config
 	d, w, hidden := c.D, c.Fc1Out(), c.Hidden()
 	_, kv := c.KV()
@@ -147,39 +168,30 @@ func (g *Model) layout(buf *metal.Buffer, n, t, k int, train bool) (acts, int) {
 func (g *Model) pass(n, t, k int, train bool) acts {
 	g.check()
 	_, size := g.layout(nil, n, t, k, train)
-	a, _ := g.layout(g.arena.get(g.ctx.dev, size), n, t, k, train)
+	a, _ := g.layout(g.arena.get(g.ctx, size), n, t, k, train)
 	return a
 }
 
 // eval is pass for an evaluation of the windows of t ids in ids, k rows of
-// which go through the head, with the ids written into a.ids as uint32s.
+// which go through the head, with the ids staged for a.ids.
 func (g *Model) eval(ids []uint16, t, k int) acts {
 	a := g.pass(len(ids), t, k, false)
-	u := a.ids.uint32s()
-	for i, id := range ids {
-		u[i] = uint32(id)
-	}
+	g.host.ids = appendIDs(g.host.ids[:0], ids)
 	return a
-}
-
-// logits is a.z as a tensor over its buffer, k×V.
-func (a acts) logits() *tensor.Tensor {
-	z := a.z.floats()
-	return tensor.FromSlice(z[:len(z):len(z)], a.z.Rows, a.z.Cols)
 }
 
 // grown is a buffer of the device that the passes reuse, which grows to the
 // largest of them.
-type grown struct{ buf *metal.Buffer }
+type grown struct{ buf *Buffer }
 
 // get returns the buffer, which holds n ≥ 1 float32s at least: if it holds
 // fewer, or there is none, it first makes one of n, and releases the old. A
-// tensor of an earlier pass over the old buffer stays valid memory, since
-// Release drops only Metal's object (D4).
-func (s *grown) get(dev *metal.Device, n int) *metal.Buffer {
+// tensor of an earlier pass over the old buffer stays valid memory
+// (Buffer.Release).
+func (s *grown) get(c *Context, n int) *Buffer {
 	if s.buf == nil || s.buf.Len() < 4*n {
 		s.release()
-		s.buf = dev.NewBuffer(4 * n)
+		s.buf = c.NewBuffer(4 * n)
 	}
 	return s.buf
 }

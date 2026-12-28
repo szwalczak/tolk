@@ -3,7 +3,6 @@
 package gpt2
 
 import (
-	"errors"
 	"math"
 	"slices"
 	"sync"
@@ -13,7 +12,7 @@ import (
 	"tolk/internal/dataset"
 	"tolk/internal/gpt"
 	"tolk/internal/gpu"
-	"tolk/internal/metal"
+	"tolk/internal/gpu/gputest"
 	"tolk/internal/nn"
 	"tolk/internal/tensor"
 	"tolk/internal/testutil"
@@ -34,21 +33,12 @@ var onGPU struct {
 }
 
 // realGPU returns GPT-2 on the GPU and on the CPU, over the same weights, and
-// its tokenizer, or skips t without the files or without Metal (D3).
+// its tokenizer, or skips t without the files or a GPU (D3).
 func realGPU(t *testing.T) (*gpu.Model, *gpt.Model, *tokenizer.BPE) {
 	t.Helper()
 	m, tok := realGPT2(t)
-	onGPU.once.Do(func() {
-		ctx, err := gpu.New()
-		if err != nil {
-			onGPU.err = err
-			return
-		}
-		onGPU.g, onGPU.err = gpu.NewModel(ctx, m)
-	})
-	if errors.Is(onGPU.err, metal.ErrUnsupported) {
-		t.Skip(onGPU.err)
-	}
+	ctx := gputest.Context(t)
+	onGPU.once.Do(func() { onGPU.g, onGPU.err = gpu.NewModel(ctx, m) })
 	if onGPU.err != nil {
 		t.Fatal(onGPU.err)
 	}
@@ -110,7 +100,7 @@ func top2(row []float32) (best int, lead float64) {
 // them, whose rows after the prompt are the rows that pick each id: Δ of
 // those 40 rows' logits, and each row's margin, the top logit minus the
 // second, logged against 20·Δ. The GPU's last row of each window lies within
-// 10·Δ of the CPU's row. Skips without the files or without Metal.
+// 10·Δ of the CPU's row. Skips without the files or a GPU.
 func TestGPT2GreedyGPU(t *testing.T) {
 	g, m, tok := realGPU(t)
 	ids, err := tok.Encode(postPrompt)
@@ -235,7 +225,7 @@ func contexts(ps []Passage) int {
 // TestGPT2PaddedBatchGPU is TestGPT2PaddedBatch on the GPU: each passage
 // scores to its own bits in any batch, whatever the pad, which needs that no
 // kernel's order of sums depends on the padded length (step 6). Skips without
-// the files or without Metal.
+// the files or a GPU.
 func TestGPT2PaddedBatchGPU(t *testing.T) {
 	_, tok, all := realLAMBADA(t)
 	g, _, _ := realGPU(t)
@@ -246,7 +236,7 @@ func TestGPT2PaddedBatchGPU(t *testing.T) {
 // Tiny Shakespeare's val by LossesAt at S = 512, in the same batches, against
 // phase 10's 351–352 ids a second at 2.62 GB and its 4.1135 nats an id. D14's
 // bar is 1,053 ids a second. The peak is the process's, so it runs alone.
-// Skips without GPT-2's files, the corpus or Metal.
+// Skips without GPT-2's files, the corpus or a GPU.
 //
 //	LLM_LONG=1 go test -v -run 'TestGPT2EvalCostGPU$' ./internal/gpt2
 func TestGPT2EvalCostGPU(t *testing.T) {
@@ -295,7 +285,7 @@ const floorRows = 2048
 // Each corpus logs its floor and the CPU's time for it, the largest error of
 // a row against 10·Δ, its val in nats a token and bits a byte against phase
 // 10's, and its time and ids a second; the process's peak comes last. A
-// corpus without its files is skipped, and the test without Metal. About 6
+// corpus without its files is skipped, and the test without a GPU. About 6
 // minutes and 4.8 GB:
 //
 //	LLM_LONG=1 go test -v -timeout 0 -run 'TestGPT2CorporaGPU$' ./internal/gpt2

@@ -28,7 +28,8 @@
 // and Floor, in tasks/11-modern.md for GradStepSwiGLU, the gradient check's
 // step for a GPT with SwiGLU, and FloorFactor, which a cache that rolls
 // shares with the GPU's tests, and in tasks/12-finetune.md for Gzipped, from
-// the tests of testutil's profiles, chat and cmd/tokenize, and OASSTDir.
+// the tests of testutil's profiles, chat and cmd/tokenize, and OASSTDir, and in
+// tasks/12b-cuda.md for GPURequired.
 package testutil
 
 import (
@@ -376,4 +377,16 @@ func MustPanicWith(t testing.TB, what, prefix string, f func()) {
 		}
 	}()
 	f()
+}
+
+// GPURequired fails t with err, the reason that there is no GPU
+// (gpu.ErrNoDevice), under LLM_GPU_REQUIRED=1, and does nothing otherwise. A
+// test that skips without a GPU, or falls back to the CPU, calls it first, so
+// that on a machine whose GPU is what is tested, one that cannot be reached
+// does not pass as "ok" (D12 of tasks/12b-cuda.md).
+func GPURequired(t testing.TB, err error) {
+	t.Helper()
+	if os.Getenv("LLM_GPU_REQUIRED") == "1" {
+		t.Fatal(err)
+	}
 }

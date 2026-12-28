@@ -24,6 +24,7 @@ import (
 	"tolk/internal/dataset"
 	"tolk/internal/gpt"
 	"tolk/internal/gpu"
+	"tolk/internal/gpu/gputest"
 	"tolk/internal/nn"
 	"tolk/internal/recipe"
 	"tolk/internal/scaling"
@@ -814,7 +815,7 @@ func gradeSums(key []keyEntry, grades []grade) map[[2]string]*gradeSum {
 // seed 1 and 3·10⁻⁵ from GPT-2, at step 620, the end of its second epoch, and
 // on the GPU val's batches through LossPadded give its log's last val to the
 // bit, the run's own evaluation. Skips without the checkpoint, the data or
-// Metal. About 15 seconds and 4.1 GB:
+// a GPU. About 15 seconds and 4.1 GB:
 //
 //	LLM_LONG=1 go test -v -run 'TestFinalReadBack$' ./internal/gpt2
 func TestFinalReadBack(t *testing.T) {
@@ -826,11 +827,7 @@ func TestFinalReadBack(t *testing.T) {
 	if r.Corpus != chat.OASST || r.Base != "gpt2" || r.LR != 3e-5 || r.Seed != 1 || r.PromptLoss || f.at.Step != 620 || last.Step != 620 {
 		t.Errorf("final.ckpt is not D11's winning run at its best epoch: %+v at step %d", r, f.at.Step)
 	}
-	ctx, err := gpu.New()
-	if err != nil {
-		t.Skip(err)
-	}
-	g, err := gpu.NewModel(ctx, f.m)
+	g, err := gpu.NewModel(gputest.Context(t), f.m)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1245,7 +1242,7 @@ func forgetting(c *recipe.Corpus, pos []int, before, after []float64, read []boo
 // and after (ScoreLAMBADA), and the passages that turned; and the share of
 // the mass that the final model puts on the three new ids on Shakespeare's
 // val, against derivation 2's bound before the fine-tune. Skips without the
-// checkpoint, the data, GPT-2's files or Metal; a corpus without its files is
+// checkpoint, the data, GPT-2's files or a GPU; a corpus without its files is
 // skipped. About 12 minutes and 4.4 GB:
 //
 //	LLM_LONG=1 go test -v -timeout 0 -run 'TestFinalForgetting$' ./internal/gpt2
@@ -1253,11 +1250,7 @@ func TestFinalForgetting(t *testing.T) {
 	testutil.LongExperiment(t)
 	before, _, tok := realGPU(t)
 	f := loadFinal(t)
-	ctx, err := gpu.New()
-	if err != nil {
-		t.Fatal(err)
-	}
-	after, err := gpu.NewModel(ctx, f.m)
+	after, err := gpu.NewModel(gputest.Context(t), f.m)
 	if err != nil {
 		t.Fatal(err)
 	}

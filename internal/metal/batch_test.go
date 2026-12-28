@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"math"
 	"runtime"
-	"slices"
 	"testing"
 	"time"
 	"weak"
@@ -268,44 +267,6 @@ func TestOrder(t *testing.T) {
 	for i, v := range x.floats() {
 		if v != k {
 			t.Fatalf("x[%d] = %v, want %d", i, v, k)
-		}
-	}
-}
-
-// TestOnly: a batch under Only records the dispatches that its keep keeps
-// and drops the others, from the next Dispatch on. keep sees each
-// dispatch's pipeline name and threadgroups, in order, a dropped one
-// included. A dropped dispatch is still checked, and panics as any does.
-// Only(nil) records every dispatch again. Of x += 1, z = x + y and y += 1,
-// with the add dropped, x and y end at 1 and z at 0; had the add run, z would
-// be 1.
-func TestOnly(t *testing.T) {
-	d := device(t)
-	inc, add := kernel(t, "inc"), kernel(t, "add")
-	const n = 1000
-	x, y, z := newGuarded(t, d, n), newGuarded(t, d, n), newGuarded(t, d, n)
-	groups, threads := line(n, 256)
-	var seen []string
-	b := d.Begin()
-	b.Only(func(name string, g [3]int) bool {
-		seen = append(seen, fmt.Sprint(name, g))
-		return name == "inc"
-	})
-	b.Dispatch(inc, groups, threads, x.arg(), Bytes(uint32(n)))
-	b.Dispatch(add, [3]int{groups[0], 1, 2}, threads, x.arg(), y.arg(), z.arg(), Bytes(uint32(n)))
-	testutil.MustPanicWith(t, "a dropped dispatch of too many threads", fmt.Sprintf("metal: threadgroups of [%d 1 1] threads for add", add.MaxThreads()+1),
-		func() {
-			b.Dispatch(add, groups, [3]int{add.MaxThreads() + 1, 1, 1}, x.arg(), y.arg(), z.arg(), Bytes(uint32(n)))
-		})
-	b.Only(nil)
-	b.Dispatch(inc, groups, threads, y.arg(), Bytes(uint32(n)))
-	end(t, b)
-	if want := []string{"inc[4 1 1]", "add[4 1 2]"}; !slices.Equal(seen, want) {
-		t.Errorf("keep saw %q, want %q", seen, want)
-	}
-	for i := range n {
-		if x.floats()[i] != 1 || y.floats()[i] != 1 || z.floats()[i] != 0 {
-			t.Fatalf("entry %d: x %v, y %v, z %v; want 1, 1 and 0", i, x.floats()[i], y.floats()[i], z.floats()[i])
 		}
 	}
 }

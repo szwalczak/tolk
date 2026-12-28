@@ -15,8 +15,7 @@ import (
 	"unicode/utf8"
 
 	"tolk/internal/dataset"
-	"tolk/internal/gpu"
-	"tolk/internal/metal"
+	"tolk/internal/gpu/gputest"
 	"tolk/internal/nn"
 	"tolk/internal/recipe"
 	"tolk/internal/tensor"
@@ -1065,11 +1064,7 @@ func TestCommandLine(t *testing.T) {
 // and scores on the CPU, with the weights that the GPU's passes trained. The
 // GPU refuses a GPT with dropout (D7 there), and the session stays Ready.
 func TestTrainOnGPU(t *testing.T) {
-	if _, err := gpu.New(); errors.Is(err, metal.ErrUnsupported) {
-		t.Skip(err)
-	} else if err != nil {
-		t.Fatal(err)
-	}
+	gputest.Context(t)
 	const text, tol = "ąb\nąb\nąb\n", 1e-4 // the logs lie 2.1·10⁻⁶ apart trained, and 1.1·10⁻⁷ resumed
 	r := smallGPT()
 	s, dir := built(t, r)

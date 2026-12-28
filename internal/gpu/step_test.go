@@ -88,8 +88,8 @@ func (s stepper) step() {
 	s.opt.Step(3e-3)
 }
 
-// device names where a step runs.
-func device(gpu bool) string {
+// deviceKey names where a step runs.
+func deviceKey(gpu bool) string {
 	if gpu {
 		return "gpu"
 	}
@@ -108,7 +108,7 @@ func BenchmarkStep(b *testing.B) {
 	ctx := testContext(b)
 	for _, s := range stepShapes {
 		for _, gpu := range []bool{false, true} {
-			b.Run(s.name+"/"+device(gpu), func(b *testing.B) {
+			b.Run(s.name+"/"+deviceKey(gpu), func(b *testing.B) {
 				st := newStepper(b, ctx, s.c, s.b, gpu)
 				st.step()
 				b.ReportAllocs()
@@ -342,7 +342,7 @@ func TestPassKinds(t *testing.T) {
 					}
 				}
 			}
-			if want := ctx.Device().Name() + "'s GPU"; g.Device() != want {
+			if want := ctx.Device() + "'s GPU"; g.Device() != want {
 				t.Errorf("Device() = %q, want %q", g.Device(), want)
 			}
 		})

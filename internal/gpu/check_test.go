@@ -4,7 +4,6 @@ import (
 	"slices"
 	"testing"
 
-	"tolk/internal/metal"
 	"tolk/internal/tensor"
 	"tolk/internal/testutil"
 )
@@ -14,7 +13,7 @@ import (
 // (D13). A matrix marked out is one that the kernels write; every other
 // float32 of the buffer must keep its bits.
 type arena struct {
-	buf  *metal.Buffer
+	mem  *testBuffer
 	mats []Mat
 	out  []bool
 }
@@ -36,28 +35,26 @@ func newArena(t testing.TB, c *Context, specs ...spec) *arena {
 		a.out = append(a.out, s.out)
 		end += s.rows * s.cols
 	}
-	a.buf = c.Device().NewBuffer(4 * (end + guard))
-	t.Cleanup(a.buf.Release)
+	a.mem = newTestBuffer(t, c, end+guard)
 	for i := range a.mats {
-		a.mats[i].Buf = a.buf
+		a.mats[i].Buf = a.mem.buf
 	}
-	u := a.buf.Uint32s()
-	for i := range u {
-		u[i] = canary
+	for i := range a.mem.u {
+		a.mem.u[i] = canary
 	}
 	return a
 }
 
-// f is the float32s of matrix i.
+// f is the host's float32s of matrix i.
 func (a *arena) f(i int) []float32 {
 	m := a.mats[i]
-	return a.buf.Floats()[m.Off : m.Off+m.Rows*m.Cols]
+	return a.mem.host[m.Off : m.Off+m.Rows*m.Cols]
 }
 
 // u is the uint32s of matrix i, over the same memory as f.
 func (a *arena) u(i int) []uint32 {
 	m := a.mats[i]
-	return a.buf.Uint32s()[m.Off : m.Off+m.Rows*m.Cols]
+	return a.mem.u[m.Off : m.Off+m.Rows*m.Cols]
 }
 
 // normal fills matrix i with N(0, σ²) from r.
@@ -73,15 +70,15 @@ func (a *arena) normal(i int, r *tensor.RNG, sigma float64) {
 //   - every float32 outside the matrices marked out keeps its bits: the
 //     inputs, the guards and the gaps.
 //
-// The buffer holds the results of the runs after it.
-func (a *arena) run(t testing.TB, c *Context, rec func(b *metal.Batch)) {
+// The buffer holds the results of the second run after it, on both sides.
+func (a *arena) run(t testing.TB, c *Context, rec func(b *Batch)) {
 	t.Helper()
-	u := a.buf.Uint32s()
+	u := a.mem.u
 	before := slices.Clone(u)
 	once := func() {
-		b := c.Device().Begin()
+		b := begin(c, a.mem)
 		rec(b)
-		end(t, b)
+		finish(t, b, a.mem)
 	}
 	once()
 	first := slices.Clone(u)
@@ -113,15 +110,21 @@ func (a *arena) run(t testing.TB, c *Context, rec func(b *metal.Batch)) {
 // and of step 7 of tasks/11-modern.md, before anything is recorded (D2), and
 // the operands at the edges of the rules pass: in place where a kernel may
 // work in place, and with no entry, where nothing is recorded. The matrices
-// lie in one buffer of 100 float32s, and another where a rule needs two.
+// lie in one buffer of 100 float32s, and another where a rule needs two. The
+// batch uploads the indices before the first dispatch: ids, an order in the
+// way of what it orders, and orders right and wrong. Indices that it did not
+// upload, or not to their end, panic too, whatever the device holds there.
 func TestChecks(t *testing.T) {
 	c := testContext(t)
-	buf, other := c.Device().NewBuffer(4*100), c.Device().NewBuffer(4*100)
-	t.Cleanup(buf.Release)
-	t.Cleanup(other.Release)
-	ids := Dense(buf, 90, 1, 4)
-	copy(ids.Buf.Uint32s()[90:94], []uint32{0, 1, 2, 3})
-	b := c.Device().Begin()
+	buf, other := newTestBuffer(t, c, 100).buf, newTestBuffer(t, c, 100).buf
+	ids, inTheWay := Dense(buf, 90, 1, 4), Dense(buf, 4, 1, 4)
+	order := func(k int) Mat { return Dense(other, 40+4*k, 1, 4) }
+	b := c.Begin()
+	b.UploadIDs(ids, []uint32{0, 1, 2, 3})
+	b.UploadIDs(inTheWay, []uint32{0, 1, 0, 1})
+	for k, o := range [][]uint32{{0, 1, 1, 0}, {0, 2, 0, 1}, {0, 1, 0, 2}, {1, 0, 0, 1}} {
+		b.UploadIDs(order(k), o)
+	}
 	// normBack records LayerNormBackward with dx and dγ, the others apart.
 	normBack := func(dx, dgamma Mat) {
 		c.LayerNormBackward(b, dx, dgamma, Dense(buf, 13, 1, 3), Dense(buf, 30, 2, 3), Dense(buf, 40, 2, 3),
@@ -172,30 +175,19 @@ func TestChecks(t *testing.T) {
 		{"dst over rows", "gpu: dst shares float32s with rows",
 			func() { c.Gather(b, Dense(buf, 84, 4, 2), Dense(buf, 10, 4, 2), ids) }},
 		{"keys out of order", "gpu: ScatterAdd: order's key 0 at 1 comes after 1",
-			func() {
-				o := Dense(other, 0, 1, 4)
-				copy(other.Uint32s(), []uint32{0, 1, 1, 0})
-				c.ScatterAdd(b, Dense(buf, 0, 2, 3), Dense(buf, 10, 2, 3), o)
-			}},
+			func() { c.ScatterAdd(b, Dense(buf, 0, 2, 3), Dense(buf, 10, 2, 3), order(0)) }},
 		{"the rows added into over order", "gpu: dst shares float32s with order",
-			func() {
-				copy(buf.Uint32s()[4:8], []uint32{0, 1, 0, 1})
-				c.ScatterAdd(b, Dense(buf, 0, 2, 3), Dense(buf, 10, 2, 3), Dense(buf, 4, 1, 4))
-			}},
+			func() { c.ScatterAdd(b, Dense(buf, 0, 2, 3), Dense(buf, 10, 2, 3), inTheWay) }},
 		{"the sums over y", "gpu: dst shares float32s with y",
 			func() { c.ColDots(b, Dense(buf, 22, 1, 3), Dense(buf, 0, 2, 3), Dense(buf, 20, 2, 3)) }},
 		{"a row of order past src", "gpu: order's rows holds 2 at 1, want below 2",
-			func() {
-				o := Dense(other, 0, 1, 4)
-				copy(other.Uint32s(), []uint32{0, 2, 0, 1})
-				c.ScatterAdd(b, Dense(buf, 0, 2, 3), Dense(buf, 10, 2, 3), o)
-			}},
+			func() { c.ScatterAdd(b, Dense(buf, 0, 2, 3), Dense(buf, 10, 2, 3), order(1)) }},
 		{"a key of order past dst", "gpu: order's keys holds 2 at 1, want below 2",
-			func() {
-				o := Dense(other, 0, 1, 4)
-				copy(other.Uint32s(), []uint32{0, 1, 0, 2})
-				c.ScatterAdd(b, Dense(buf, 0, 2, 3), Dense(buf, 10, 2, 3), o)
-			}},
+			func() { c.ScatterAdd(b, Dense(buf, 0, 2, 3), Dense(buf, 10, 2, 3), order(2)) }},
+		{"rows not uploaded", "gpu: rows holds indices that the batch did not upload whole",
+			func() { c.Gather(b, Dense(buf, 0, 4, 2), Dense(buf, 10, 4, 2), Dense(buf, 80, 1, 4)) }},
+		{"rows past the end of their upload", "gpu: rows holds indices that the batch did not upload whole",
+			func() { c.Gather(b, Dense(buf, 0, 4, 2), Dense(buf, 10, 4, 2), Dense(buf, 91, 1, 4)) }},
 		{"an X in another buffer", "gpu: SumColumns: x in another buffer than the first sum's",
 			func() {
 				c.SumColumns(b, Sum{Dst: Dense(buf, 0, 1, 3), X: Dense(buf, 10, 2, 3)},
@@ -320,8 +312,7 @@ func TestChecks(t *testing.T) {
 	c.SumColumns(b, Sum{Dst: Dense(other, 0, 1, 3), X: Dense(buf, 10, 2, 3), Y: Dense(buf, 10, 2, 3)},
 		Sum{Dst: Dense(other, 3, 1, 0), X: Dense(buf, 0, 2, 0)})
 	c.ScatterAdd(b, Dense(buf, 0, 2, 3), Dense(buf, 10, 0, 3), Dense(buf, 20, 1, 0))
-	copy(other.Uint32s(), []uint32{1, 0, 0, 1})
-	c.ScatterAdd(b, Dense(buf, 0, 2, 0), Dense(buf, 10, 2, 0), Dense(other, 0, 1, 4))
+	c.ScatterAdd(b, Dense(buf, 0, 2, 0), Dense(buf, 10, 2, 0), order(3))
 	c.RMSNorm(b, Dense(buf, 0, 0, 3), Dense(buf, 0, 0, 3), Dense(buf, 0, 1, 0), Dense(buf, 0, 0, 3), Dense(buf, 40, 1, 3))
 	c.RMSNormBackward(b, Dense(buf, 0, 0, 3), Dense(buf, 40, 1, 3), Dense(buf, 0, 0, 3), Dense(buf, 0, 0, 3),
 		Dense(buf, 0, 1, 0), Dense(buf, 50, 1, 3))

@@ -3,7 +3,6 @@ package gpu
 import (
 	"fmt"
 
-	"tolk/internal/metal"
 	"tolk/internal/nn"
 )
 
@@ -42,10 +41,10 @@ type normParams struct {
 // derivation 10's bound of nn.LayerNorm's, which computes in float64 and
 // rounds once. y, xhat and r share no float32 with each other or with the
 // inputs.
-func (c *Context) LayerNorm(b *metal.Batch, y, xhat, r, x, gamma, beta Mat) {
+func (c *Context) LayerNorm(b *Batch, y, xhat, r, x, gamma, beta Mat) {
 	if checkNorm(y, xhat, r, x, named{"gamma", gamma}, named{"beta", beta}) {
 		g, t := rowGrid(x.Rows)
-		b.Dispatch(c.layerNorm, g, t, arg(x), arg(gamma), arg(beta), arg(y), arg(xhat), arg(r), normArgs(x))
+		b.dispatch(c.layerNorm, g, t, arg(x), arg(gamma), arg(beta), arg(y), arg(xhat), arg(r), normArgs(x))
 	}
 }
 
@@ -60,10 +59,10 @@ func (c *Context) LayerNorm(b *metal.Batch, y, xhat, r, x, gamma, beta Mat) {
 // which computes in float64 and rounds once, while Σ x² stays below float32's
 // largest number. y, xhat and r share no float32 with each other or with the
 // inputs.
-func (c *Context) RMSNorm(b *metal.Batch, y, xhat, r, x, gamma Mat) {
+func (c *Context) RMSNorm(b *Batch, y, xhat, r, x, gamma Mat) {
 	if checkNorm(y, xhat, r, x, named{"gamma", gamma}) {
 		g, t := rowGrid(x.Rows)
-		b.Dispatch(c.rmsNorm, g, t, arg(x), arg(gamma), arg(y), arg(xhat), arg(r), normArgs(x))
+		b.dispatch(c.rmsNorm, g, t, arg(x), arg(gamma), arg(y), arg(xhat), arg(r), normArgs(x))
 	}
 }
 
@@ -88,8 +87,8 @@ func checkNorm(y, xhat, r, x Mat, ps ...named) bool {
 }
 
 // normArgs is a norm kernel's NormParams for rows like those of x.
-func normArgs(x Mat) metal.Arg {
-	return metal.Bytes(normParams{uint32(x.Rows), uint32(x.Cols), nn.NormEps})
+func normArgs(x Mat) argument {
+	return constants(normParams{uint32(x.Rows), uint32(x.Cols), nn.NormEps})
 }
 
 // LayerNormBackward records nn.LayerNorm's Backward for dy (n×d), from the
@@ -102,7 +101,7 @@ func normArgs(x Mat) metal.Arg {
 // x̂ and r. dgamma and dbeta (1×d each) gain ColDots and ColSums, the CPU's
 // bits on the same dy and x̂, in one dispatch (SumColumns). dx shares no
 // float32 with the others, nor do dgamma and dbeta.
-func (c *Context) LayerNormBackward(b *metal.Batch, dx, dgamma, dbeta, dy, xhat, r, gamma Mat) {
+func (c *Context) LayerNormBackward(b *Batch, dx, dgamma, dbeta, dy, xhat, r, gamma Mat) {
 	checkNormDx(dx, dy, xhat, r, gamma)
 	dense("dgamma", dgamma, 1, dy.Cols)
 	dense("dbeta", dbeta, 1, dy.Cols)
@@ -121,7 +120,7 @@ func (c *Context) LayerNormBackward(b *metal.Batch, dx, dgamma, dbeta, dy, xhat,
 // dx (n×d) lies within derivation 10 of tasks/11-modern.md's bound of
 // nn.RMSNorm's on the same x̂ and r, and dgamma (1×d) gains ColDots, the
 // CPU's bits. dx shares no float32 with the others, nor does dgamma.
-func (c *Context) RMSNormBackward(b *metal.Batch, dx, dgamma, dy, xhat, r, gamma Mat) {
+func (c *Context) RMSNormBackward(b *Batch, dx, dgamma, dy, xhat, r, gamma Mat) {
 	checkNormDx(dx, dy, xhat, r, gamma)
 	dense("dgamma", dgamma, 1, dy.Cols)
 	apartAll([]named{{"dgamma", dgamma}}, []named{{"dx", dx}, {"dy", dy}, {"xhat", xhat}, {"r", r}, {"gamma", gamma}})
@@ -143,12 +142,12 @@ func checkNormDx(dx, dy, xhat, r, gamma Mat) {
 
 // normDx records the kernel p of a norm's dx on operands that checkNormDx
 // has passed. Nothing is recorded for no entry.
-func (c *Context) normDx(b *metal.Batch, p *metal.Pipeline, dx, dy, xhat, r, gamma Mat) {
+func (c *Context) normDx(b *Batch, p pipeline, dx, dy, xhat, r, gamma Mat) {
 	if dy.Rows*dy.Cols == 0 {
 		return
 	}
 	g, t := rowGrid(dy.Rows)
-	b.Dispatch(p, g, t, arg(dy), arg(xhat), arg(r), arg(gamma), arg(dx), normArgs(dy))
+	b.dispatch(p, g, t, arg(dy), arg(xhat), arg(r), arg(gamma), arg(dx), normArgs(dy))
 }
 
 // softmaxParams is the MSL struct SoftmaxParams of rows.metal.
@@ -166,13 +165,13 @@ type softmaxParams struct{ N, T uint32 }
 // p_j lies within derivation 10's bound of it. A row reads no score after
 // its position, so its bits do not change when they do, nor with t
 // (causality, derivation 5).
-func (c *Context) Softmax(b *metal.Batch, s Mat) {
+func (c *Context) Softmax(b *Batch, s Mat) {
 	dense("s", s, s.Rows, s.Cols)
 	if s.Rows*s.Cols == 0 {
 		return
 	}
 	g, t := rowGrid(s.Rows)
-	b.Dispatch(c.softmax, g, t, arg(s), metal.Bytes(softmaxParams{uint32(s.Rows), uint32(s.Cols)}))
+	b.dispatch(c.softmax, g, t, arg(s), constants(softmaxParams{uint32(s.Rows), uint32(s.Cols)}))
 }
 
 // SoftmaxBackward records the backward of Softmax: da (n×t), the gradient
@@ -185,7 +184,7 @@ func (c *Context) Softmax(b *metal.Batch, s Mat) {
 //
 // Each entry lies within derivation 10's bound of it. Entries of da after
 // the position are not read. p shares no float32 with da.
-func (c *Context) SoftmaxBackward(b *metal.Batch, da, p Mat) {
+func (c *Context) SoftmaxBackward(b *Batch, da, p Mat) {
 	dense("da", da, da.Rows, da.Cols)
 	dense("p", p, da.Rows, da.Cols)
 	if da.Rows*da.Cols == 0 {
@@ -193,7 +192,7 @@ func (c *Context) SoftmaxBackward(b *metal.Batch, da, p Mat) {
 	}
 	apart("da", da, "p", p)
 	g, t := rowGrid(da.Rows)
-	b.Dispatch(c.softmaxBackward, g, t, arg(da), arg(p), metal.Bytes(softmaxParams{uint32(da.Rows), uint32(da.Cols)}))
+	b.dispatch(c.softmaxBackward, g, t, arg(da), arg(p), constants(softmaxParams{uint32(da.Rows), uint32(da.Cols)}))
 }
 
 // entropyParams is the MSL struct EntropyParams of rows.metal.
@@ -207,7 +206,7 @@ type entropyParams struct{ N, V, Grad uint32 }
 // as nn.CrossEntropy's AppendLosses gives it, in float64; each ℓ_k lies
 // within derivation 10's bound of it. A loss reads its own row alone.
 // loss shares no float32 with z or y, and a target past v panics (indices).
-func (c *Context) CrossEntropy(b *metal.Batch, loss, z, y Mat) {
+func (c *Context) CrossEntropy(b *Batch, loss, z, y Mat) {
 	c.crossEntropy(b, loss, Mat{}, z, y, Mat{}, false)
 }
 
@@ -222,14 +221,14 @@ func (c *Context) CrossEntropy(b *metal.Batch, loss, z, y Mat) {
 // mean loss L = Σ_k c_k·ℓ_k is the caller's to sum, in float64, from loss.
 // dz may be z itself, which a pass of training no longer needs, and shares
 // no float32 with the others.
-func (c *Context) CrossEntropyGrad(b *metal.Batch, loss, dz, z, y, coef Mat) {
+func (c *Context) CrossEntropyGrad(b *Batch, loss, dz, z, y, coef Mat) {
 	c.crossEntropy(b, loss, dz, z, y, coef, true)
 }
 
 // crossEntropy is CrossEntropy, with the gradient if grad. Without it, z
 // takes dz's place and loss coef's, which the kernel then neither reads nor
 // writes.
-func (c *Context) crossEntropy(b *metal.Batch, loss, dz, z, y, coef Mat, grad bool) {
+func (c *Context) crossEntropy(b *Batch, loss, dz, z, y, coef Mat, grad bool) {
 	n, v := z.Rows, z.Cols
 	dense("z", z, n, v)
 	dense("loss", loss, 1, n)
@@ -242,7 +241,7 @@ func (c *Context) crossEntropy(b *metal.Batch, loss, dz, z, y, coef Mat, grad bo
 	if n > 0 && v == 0 {
 		panic(fmt.Sprintf("gpu: CrossEntropy of %d rows of no logits: a target needs one", n))
 	}
-	indices("y", y, n, v)
+	indices(b, "y", y, n, v)
 	if n == 0 {
 		return
 	}
@@ -252,6 +251,6 @@ func (c *Context) crossEntropy(b *metal.Batch, loss, dz, z, y, coef Mat, grad bo
 		apartOrSame("dz", dz, "z", z)
 	}
 	g, t := rowGrid(n)
-	b.Dispatch(c.ce, g, t, arg(z), arg(y), arg(coef), arg(loss), arg(dz),
-		metal.Bytes(entropyParams{uint32(n), uint32(v), flag(grad)}))
+	b.dispatch(c.ce, g, t, arg(z), arg(y), arg(coef), arg(loss), arg(dz),
+		constants(entropyParams{uint32(n), uint32(v), flag(grad)}))
 }

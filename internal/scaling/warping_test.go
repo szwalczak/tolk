@@ -17,6 +17,7 @@ import (
 	"testing"
 
 	"tolk/internal/gpt"
+	"tolk/internal/gpu/gputest"
 	"tolk/internal/optim"
 	"tolk/internal/plot"
 	"tolk/internal/recipe"
@@ -400,7 +401,7 @@ func checkIdentity(t *testing.T, bal balanceFile, w watchCols, steps int) {
 // the job reads it back and trains nothing. A fine-tune's job under the
 // wrapper is refused, and trains nothing.
 func TestWatchHarness(t *testing.T) {
-	ctx := gpuContext(t)
+	ctx := gputest.Context(t)
 	j := smallJob("watched", 1, 2, 0)
 	c, err := recipe.Load(testutil.CorpusDir(t, smallText()), j.Recipe)
 	if err != nil {

@@ -13,7 +13,7 @@ import (
 
 	"tolk/internal/gpt"
 	"tolk/internal/gpu"
-	"tolk/internal/metal"
+	"tolk/internal/gpu/gputest"
 	"tolk/internal/nn"
 	"tolk/internal/optim"
 	"tolk/internal/tensor"
@@ -44,21 +44,6 @@ var wraps = []named{
 	{"Rotated", func(a *optim.Adam, m *gpt.Model, w io.Writer) optim.Optimizer {
 		return NewRotated(a, m, rotatedSeed, w)
 	}},
-}
-
-// gpuOrNil returns the GPU's Context, or nil where there is no Metal, which
-// it logs: the GPU's runs are then skipped. Any other error fails t.
-func gpuOrNil(t *testing.T) *gpu.Context {
-	t.Helper()
-	ctx, err := gpu.New()
-	if errors.Is(err, metal.ErrUnsupported) {
-		t.Log(err, ": the GPU's runs are skipped")
-		return nil
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
-	return ctx
 }
 
 // passesOn returns m's passes on device, "CPU" or "GPU": m itself, or the
@@ -339,10 +324,10 @@ func checkShares(t *testing.T, name string, c gpt.Config, file []byte, steps int
 // TestHorizontalOff: at d_h = 1 no head has an orbit (so(1) = 0), and a run of
 // the small GPT with one-dimensional heads under Horizontal has the log and
 // the weights of the run under its AdamW alone, to the bit, tied and untied,
-// on the CPU and on the GPU (skipped without Metal); every share it writes
+// on the CPU and on the GPU (skipped without one); every share it writes
 // is 0.
 func TestHorizontalOff(t *testing.T) {
-	ctx := gpuOrNil(t)
+	ctx := gputest.OrNil(t)
 	for _, untied := range []bool{false, true} {
 		c := gpt.Config{V: 24, T: 8, D: 8, Heads: 8, L: 2, Untied: untied}
 		for _, device := range []string{"CPU", "GPU"} {
@@ -377,10 +362,10 @@ func TestHorizontalOff(t *testing.T) {
 // resumed at each of its points from the weights, the optimizer's state
 // (the Adam's) and the loop's state there, has the log, the weights and the
 // CSV rows of the run straight through, to the bit, in its four layouts, on
-// the CPU and on the GPU (skipped without Metal). Rotated's bases are drawn
+// the CPU and on the GPU (skipped without one). Rotated's bases are drawn
 // from its seed again.
 func TestWrappedResume(t *testing.T) {
-	ctx := gpuOrNil(t)
+	ctx := gputest.OrNil(t)
 	for _, w := range wraps {
 		for _, c := range models {
 			for _, device := range []string{"CPU", "GPU"} {

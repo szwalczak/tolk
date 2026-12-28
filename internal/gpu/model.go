@@ -7,37 +7,47 @@ import (
 	"time"
 
 	"tolk/internal/gpt"
-	"tolk/internal/metal"
 	"tolk/internal/nn"
 	"tolk/internal/tensor"
 )
 
 // Model is a gpt.Model on the GPU (D7, D8 of tasks/10b-gpu.md). NewModel
-// moves the model's parameters into two buffers of the device, one for the
-// weights and one for the gradients, and points each W.Data and Grad.Data at
-// its place in them. So the GPU's passes read the very numbers of the CPU's
-// model, which keeps computing on them as before, to the bit: AdamW,
-// clipping, checkpoints and sampling need no copy and no sync (D8).
+// moves the model's parameters into two mirrors, one for the weights and one
+// for the gradients, and points each W.Data and Grad.Data at its place on
+// their host's side. So the CPU's model keeps computing on its numbers as
+// before, to the bit: AdamW, clipping, checkpoints and sampling need no copy
+// and no sync (D8). On Metal the two sides are one memory, and the GPU's
+// passes read those very numbers.
+//
+// On a device with memory of its own (D9 of tasks/12b-cuda.md) the host owns
+// the numbers, and every pass uploads the weights before it computes, since
+// AdamW, a resume or a merge may have changed them. The gradients belong to
+// the device within an accumulation: a training pass adds into its side and
+// downloads the sum, so the host's gradients are always the sum so far, and
+// go up in the first pass alone (gradState). No other code may write one
+// between two passes of an accumulation.
 //
 // Step 6 gives the passes of an evaluation: Forward, LogitsAt, and the losses
 // of LossAt, LossesAt and Loss, which score the rows of the batches of
 // gpt.Config.Batches, as the CPU's model does. Step 7 gives the pass of
-// training, LossGrad, which adds the gradient into the gradients' buffer,
+// training, LossGrad, which adds the gradient into the gradients' mirror,
 // with ZeroGrad and Params: so the model is a trainer.Model. Phase 12 gives
 // the passes of a fine-tune on padded batches, LossGradPadded and
 // LossPadded, gpt.Model's on the GPU (step 6 of tasks/12-finetune.md). Each
 // pass:
 //   - checks first, by pointer, that every parameter still lies in the
-//     buffers, and panics otherwise (D8): code that replaced a W.Data would
+//     mirrors, and panics otherwise (D8): code that replaced a W.Data would
 //     leave the GPU on numbers that the CPU no longer reads;
 //   - checks its arguments as gpt.Model does, before the GPU sees them;
-//   - records every kernel into one batch, which it ends and waits for (D9).
+//   - records its uploads, every kernel and its downloads into one batch,
+//     which it ends and waits for (D9).
 //
 // The matrices of a pass lie in one buffer, the arena, which grows to the
 // largest pass, as the CPU's layers keep theirs (layout). In evaluation the
 // blocks share one set of them, since no backward pass reads them
 // (derivation 9); in training each block keeps its own. The tensors that a
-// pass returns lie in the arena, the model's own until its next pass, as
+// pass returns lie in the arena, or in the host's copy of its part where the
+// host does not see the arena, the model's own until its next pass, as
 // gpt.Model's are.
 //
 // It runs phase 11's options of gpt.Config too, each alone or together (step
@@ -63,8 +73,9 @@ import (
 type Model struct {
 	ctx            *Context
 	m              *gpt.Model
-	offs           []int         // the offset of each of m.Params() in both buffers, in float32s, and the total last
-	weights, grads *metal.Buffer // every W and every Grad, in the order of m.Params()
+	offs           []int  // the offset of each of m.Params() in both mirrors, in float32s, and the total last
+	weights, grads mirror // every W and every Grad, in the order of m.Params()
+	gradState      gradState
 
 	tok, pos, head Mat     // C (V×d), P (T×d), and H (V×d): C itself unless untied; no P with RoPE
 	rope           *rope   // RoPE's table with Config.Pos "rope", else nil
@@ -73,11 +84,12 @@ type Model struct {
 	lnf            norm // LN_f
 
 	arena      grown     // the matrices of a pass (layout)
+	host       staged    // the host's side of a pass's copies
 	batch      gpt.Batch // the batch of an evaluation (gpt.Config.Batches), or LossPadded's rows of weight > 0
 	rowWeights []float32 // the weights of LossPadded's rows
 	keys       []uint32  // the position of each row of a training pass, the keys of dP's scatter
 
-	// A profile's (step 8): what each pass records, by metal.Batch.Only, nil
+	// A profile's (step 8): what each pass records, by Batch.Only, nil
 	// for all; and what the last pass took.
 	only func(name string, groups [3]int) bool
 	last passTime
@@ -108,26 +120,40 @@ type norm struct {
 	rms  bool
 }
 
+// gradState is how the two sides of the gradients' mirror stand before a
+// pass, and so what a training pass does to the device's before it adds.
+type gradState int
+
+const (
+	inStep     gradState = iota // equal: the last training pass brought its sum down
+	hostZeroed                  // the host's are 0 since ZeroGrad: the device's are cleared
+	hostAhead                   // the host's are NewModel's, or a pass failed: they go up
+)
+
 // rope is the table of RoPE's turns (D7 of tasks/11-modern.md): the cos and
 // the sin of nn.Rotary.Table's angles at the positions 0 … T−1, T×d_h/2
-// each, each rounded once to float32, in a buffer of the model's own.
+// each, each rounded once to float32, in a mirror of the model's own.
 type rope struct {
-	buf      *metal.Buffer
+	mirror
 	cos, sin Mat
 }
 
-// newRope returns the table of rot for positions 0 … n−1 in a new buffer of
-// dev.
-func newRope(dev *metal.Device, rot *nn.Rotary, n int) *rope {
+// newRope returns the table of rot for positions 0 … n−1 in a new mirror of
+// c's device, uploaded, or the device's error at the upload, and then it keeps
+// no buffer.
+func newRope(c *Context, rot *nn.Rotary, n int) (*rope, error) {
 	cos, sin := rot.Table(n)
 	k := len(cos)
-	r := &rope{buf: dev.NewBuffer(4 * 2 * k)}
-	f := r.buf.Floats()
+	r := &rope{mirror: c.newMirror(2 * k)}
 	for i := range k {
-		f[i], f[k+i] = float32(cos[i]), float32(sin[i])
+		r.host[i], r.host[k+i] = float32(cos[i]), float32(sin[i])
 	}
 	r.cos, r.sin = Dense(r.buf, 0, n, rot.Dh()/2), Dense(r.buf, k, n, rot.Dh()/2)
-	return r
+	if err := r.load(c); err != nil {
+		r.buf.Release()
+		return nil, err
+	}
+	return r, nil
 }
 
 // block is a gpt.Block's.
@@ -136,19 +162,20 @@ type block struct {
 	proj, out, fc1, fc2 linear
 }
 
-// NewModel moves the parameters of m into two buffers of c's device, the
+// NewModel moves the parameters of m into two mirrors on c's device, the
 // weights and the gradients, each value copied once, and returns the model
 // that runs m on the GPU over them (D8). Afterwards m computes exactly as
 // before, since its numbers are the same.
 //
 // It returns an error, and moves nothing:
 //   - for a dropout above 0: the GPU runs without dropout (D7);
-//   - for parameters too many for one buffer of the device (MaxBuffer).
+//   - for parameters too many for one buffer of the device (MaxBuffer);
+//   - for a device that fails to take RoPE's table.
 //
 // With rotary positions it also rounds the CPU's table of their turns to
-// float32, into a buffer of its own (rope). The model holds the device's
+// float32, into a mirror of its own (rope). The model holds the device's
 // buffers until Release. A second NewModel of m moves the parameters again,
-// into buffers of its own, and the first model's passes then panic (D8).
+// into mirrors of its own, and the first model's passes then panic (D8).
 func NewModel(c *Context, m *gpt.Model) (*Model, error) {
 	if p := m.Config.Dropout; p > 0 {
 		return nil, fmt.Errorf("gpu: a dropout of %v: the GPU runs without dropout (D7 of tasks/10b-gpu.md)", p)
@@ -162,9 +189,16 @@ func NewModel(c *Context, m *gpt.Model) (*Model, error) {
 	if limit := c.dev.MaxBuffer(); 4*total > limit {
 		return nil, fmt.Errorf("gpu: %d parameters, more than a buffer of the device holds (%d bytes)", total, limit)
 	}
-	g := &Model{ctx: c, m: m, offs: offs, alpha: float32(1 / math.Sqrt(float64(m.Config.D/m.Config.Heads))),
-		weights: c.dev.NewBuffer(4 * total), grads: c.dev.NewBuffer(4 * total)}
-	w, gr := g.weights.Floats(), g.grads.Floats()
+	var table *rope
+	if m.Pos == nil {
+		var err error
+		if table, err = newRope(c, m.Blocks[0].Attn.Rotary, m.Config.T); err != nil { // the blocks share one (D6 of tasks/11-modern.md)
+			return nil, err
+		}
+	}
+	g := &Model{ctx: c, m: m, offs: offs, rope: table, alpha: float32(1 / math.Sqrt(float64(m.Config.D/m.Config.Heads))),
+		weights: c.newMirror(total), grads: c.newMirror(total), gradState: hostAhead}
+	w, gr := g.weights.host, g.grads.host
 	at := make(map[*nn.Param]int, len(ps))
 	for i, p := range ps {
 		o, n := offs[i], offs[i+1]-offs[i]
@@ -174,7 +208,7 @@ func NewModel(c *Context, m *gpt.Model) (*Model, error) {
 		at[p] = o
 	}
 	d := m.Config.D
-	mat := func(p *nn.Param, rows, cols int) Mat { return Dense(g.weights, at[p], rows, cols) }
+	mat := func(p *nn.Param, rows, cols int) Mat { return Dense(g.weights.buf, at[p], rows, cols) }
 	lin := func(l *nn.Linear) linear {
 		in, out := l.W.W.Shape[0], l.W.W.Shape[1]
 		ln := linear{w: mat(l.W, in, out), b: mat(l.B, 1, out)}
@@ -194,8 +228,6 @@ func NewModel(c *Context, m *gpt.Model) (*Model, error) {
 	g.tok, g.head = mat(m.Tok.Table, m.Config.V, d), mat(m.Head, m.Config.V, d)
 	if m.Pos != nil {
 		g.pos = mat(m.Pos.Table, m.Config.T, d)
-	} else {
-		g.rope = newRope(c.dev, m.Blocks[0].Attn.Rotary, m.Config.T) // the blocks share one (D6 of tasks/11-modern.md)
 	}
 	for _, b := range m.Blocks {
 		g.blocks = append(g.blocks, block{ln1: ln(b.LN1), ln2: ln(b.LN2),
@@ -210,33 +242,35 @@ func (g *Model) Shape() gpt.Config { return g.m.Config }
 
 // Device returns where the model runs, as a report names it: "Apple M3's
 // GPU".
-func (g *Model) Device() string { return g.ctx.dev.Name() + "'s GPU" }
+func (g *Model) Device() string { return g.ctx.Device() + "'s GPU" }
 
 // Params returns the parameters of the gpt.Model, m.Params(), whose W.Data
-// and Grad.Data lie in the GPU's buffers (D8): AdamW and the clipped norm
-// read and update them there, on the CPU, between passes, and the next pass
-// reads what they wrote (derivation 3).
+// and Grad.Data lie on the host's side of the mirrors (D8): AdamW and the
+// clipped norm read and update them there, on the CPU, between passes, and
+// the next pass reads the weights that they wrote (derivation 3).
 func (g *Model) Params() []*nn.Param { return g.m.Params() }
 
-// ZeroGrad sets the gradient of every parameter to 0: the gradients' buffer,
-// cleared by the CPU between passes. It panics as a pass does (check), so a
-// Grad.Data replaced since NewModel is not left with what it held.
+// ZeroGrad sets the gradient of every parameter to 0: the host's side of the
+// gradients, cleared by the CPU between passes, and the device's by the next
+// training pass. It panics as a pass does (check), so a Grad.Data replaced since
+// NewModel is not left with what it held.
 func (g *Model) ZeroGrad() {
 	g.check()
-	clear(g.grads.Floats())
+	clear(g.grads.host)
+	g.gradState = hostZeroed
 }
 
 // Release gives up the model's buffers of the device. The memory of the
 // weights and gradients stays the gpt.Model's, which keeps computing on it
-// on the CPU (D4: Release drops only Metal's object). A pass after Release
-// panics, and so does a second Release.
+// on the CPU (Buffer.Release). A pass after Release panics, and so does a
+// second Release.
 func (g *Model) Release() {
-	if g.weights == nil {
+	if g.weights.buf == nil {
 		panic("gpu: Release of a released model")
 	}
-	g.weights.Release()
-	g.grads.Release()
-	g.weights, g.grads = nil, nil
+	g.weights.buf.Release()
+	g.grads.buf.Release()
+	g.weights, g.grads = mirror{}, mirror{}
 	if g.rope != nil {
 		g.rope.buf.Release()
 	}
@@ -245,15 +279,20 @@ func (g *Model) Release() {
 
 // Forward returns the logits Z ((B·t)×V) of the B windows of t ids in ids,
 // gpt.Model.Forward on the GPU, within derivation 6's floor of the CPU's: a
-// tensor over the model's buffer, its own until its next pass.
+// tensor of the model's own until its next pass.
 //
 // Panics as gpt.Model.Forward does: unless 1 ≤ t ≤ T, ids holds B ≥ 1
 // windows of t, and every id is in [0, V).
 func (g *Model) Forward(ids []uint16, t int) *tensor.Tensor {
 	g.windows("Forward", ids, t)
 	a := g.eval(ids, t, len(ids))
-	g.run(func(b *metal.Batch) { g.matmul(b, a.z, g.stream(b, a, t), false, g.head, true, 1, 0) })
-	return a.logits()
+	var z []float32
+	g.run(func(b *Batch) {
+		b.UploadIDs(a.ids, g.host.ids)
+		g.matmul(b, a.z, g.stream(b, a, t), false, g.head, true, 1, 0)
+		z = b.results(a.z, &g.host.z)
+	})
+	return tensor.FromSlice(z, a.z.Rows, a.z.Cols)
 }
 
 // LogitsAt returns the given rows of Forward(ids, t), a len(rows)×V tensor,
@@ -267,8 +306,12 @@ func (g *Model) LogitsAt(ids []uint16, t int, rows []int) *tensor.Tensor {
 	g.windows("LogitsAt", ids, t)
 	below("LogitsAt", "row", rows, len(ids))
 	a := g.eval(ids, t, len(rows))
-	g.run(func(b *metal.Batch) { g.rows(b, a, t, rows, nil) })
-	return a.logits()
+	var z []float32
+	g.run(func(b *Batch) {
+		g.rows(b, a, t, rows, nil)
+		z = b.results(a.z, &g.host.z)
+	})
+	return tensor.FromSlice(z, a.z.Rows, a.z.Cols)
 }
 
 // LossAt returns the mean cross-entropy of the positions pos, each scored
@@ -309,7 +352,7 @@ func (g *Model) Loss(ids []uint16, pos []int) float64 {
 // LossGrad returns the mean cross-entropy over every row of the windows of T
 // ids that end at ends, as gpt.Model.LossGrad does (D7 of tasks/07-gpt.md),
 // and adds its gradient into the Grad of every parameter, in the gradients'
-// buffer: gpt.Model.LossGrad on the GPU (D7, D8), with the forward pass, the
+// mirror: gpt.Model.LossGrad on the GPU (D7, D8), with the forward pass, the
 // loss and the backward pass in one batch (D9). Each row's loss is the
 // cross-entropy kernel's, in float32, and their mean is summed in float64,
 // as LossAt's. So the loss lies within derivation 6's floor of the CPU's,
@@ -344,11 +387,10 @@ func (g *Model) lossGrad(ids []uint16, ends []int, grad bool) float64 {
 	}
 	n := len(ends) * c.T
 	a := g.pass(n, c.T, n, grad)
-	inputs, targets := a.ids.uint32s(), a.targets.uint32s()
-	for k, e := range ends {
-		for i := range c.T {
-			inputs[k*c.T+i], targets[k*c.T+i] = uint32(ids[e-c.T+i]), uint32(ids[e-c.T+i+1])
-		}
+	g.host.ids, g.host.targets = g.host.ids[:0], g.host.targets[:0]
+	for _, e := range ends {
+		g.host.ids = appendIDs(g.host.ids, ids[e-c.T:e])
+		g.host.targets = appendIDs(g.host.targets, ids[e-c.T+1:e+1])
 	}
 	return g.train(a, c.T, nil, float64(n), grad)
 }
@@ -359,7 +401,7 @@ func (g *Model) lossGrad(ids []uint16, ends []int, grad bool) float64 {
 //
 //	L = Σ_r w_r ℓ_r / W,   W = Σ_r w_r,
 //
-// and adds its gradient into the gradients' buffer: LossGrad's training pass
+// and adds its gradient into the gradients' mirror: LossGrad's training pass
 // on the windows of p, of p.T ≤ T ids each, whose cross-entropy kernel
 // weighs row r by its coefficient c_r = w_r/W, divided in float64 and
 // rounded once to float32 (order). A row of weight 0 gets a dz of exactly 0.
@@ -378,10 +420,7 @@ func (g *Model) LossGradPadded(p gpt.Padded) float64 {
 	total := p.Check(g.m.Config)
 	n := len(p.X)
 	a := g.pass(n, p.T, n, true)
-	inputs, targets := a.ids.uint32s(), a.targets.uint32s()
-	for r := range n {
-		inputs[r], targets[r] = uint32(p.X[r]), uint32(p.Y[r])
-	}
+	g.host.ids, g.host.targets = appendIDs(g.host.ids[:0], p.X), appendIDs(g.host.targets[:0], p.Y)
 	return g.train(a, p.T, p.W, total, true)
 }
 
@@ -409,47 +448,74 @@ func (g *Model) LossPadded(p gpt.Padded) (mean, weight float64) {
 	return weighted(g.losses(b), g.rowWeights, weight), weight
 }
 
-// train runs the training pass a of the windows of t ids in a.ids, with
-// their targets in a.targets, and returns its mean loss, Σ_r w_r ℓ_r / total
-// (weighted), w nil weighing every row 1. With grad, it adds the gradient,
-// each row's dz weighed by w_r/total (order); without, it is the loss alone,
-// which a gradient check reads, in an evaluation's layout.
+// train runs the training pass a of the windows of t ids staged for a.ids,
+// with their targets for a.targets, and returns its mean loss,
+// Σ_r w_r ℓ_r / total (weighted), w nil weighing every row 1. With grad, it
+// adds the gradient, each row's dz weighed by w_r/total (order), into the
+// device's side of the gradients, and downloads the sum; without, it is the
+// loss alone, which a gradient check reads, in an evaluation's layout.
 func (g *Model) train(a acts, t int, w []float32, total float64, grad bool) float64 {
+	state := g.gradState
 	if grad {
-		g.order(a, t, w, total)
+		g.order(a.ids.Cols, t, w, total)
+		g.gradState = hostAhead // until the sum is down, should the pass panic
 	}
-	g.run(func(b *metal.Batch) {
-		g.matmul(b, a.z, g.stream(b, a, t), false, g.head, true, 1, 0)
-		if !grad {
-			g.ctx.CrossEntropy(b, a.loss, a.z, a.targets)
-			return
+	var losses []float32
+	g.run(func(b *Batch) {
+		b.UploadIDs(a.ids, g.host.ids)
+		b.UploadIDs(a.targets, g.host.targets)
+		if grad {
+			b.Upload(a.coef, g.host.coef)
+			b.UploadIDs(a.orderC, g.host.orderC)
+			if g.rope == nil {
+				b.UploadIDs(a.orderP, g.host.orderP)
+			}
+			switch state {
+			case hostAhead:
+				g.grads.up(b)
+			case hostZeroed:
+				g.grads.zero(b)
+			}
 		}
-		g.ctx.CrossEntropyGrad(b, a.loss, a.z, a.z, a.targets, a.coef)
-		g.backward(b, a, t)
+		g.matmul(b, a.z, g.stream(b, a, t), false, g.head, true, 1, 0)
+		if grad {
+			g.ctx.CrossEntropyGrad(b, a.loss, a.z, a.z, a.targets, a.coef)
+			g.backward(b, a, t)
+			g.grads.down(b)
+		} else {
+			g.ctx.CrossEntropy(b, a.loss, a.z, a.targets)
+		}
+		losses = b.results(a.loss, &g.host.loss)
 	})
-	return weighted(a.loss.floats(), w, total)
+	if grad {
+		g.gradState = inStep
+	}
+	return weighted(losses, w, total)
 }
 
-// order writes what the backward pass of the training pass a, in windows of
-// t, reads beside its ids: each row's coefficient in the mean loss,
+// order stages what the backward pass of a training pass of n rows, in
+// windows of t, reads beside its ids: each row's coefficient in the mean loss,
 // w_r/total divided in float64 and rounded once to float32, with w nil 1/n
 // (CrossEntropyGrad, derivation 8 of tasks/12-finetune.md); and the orders
 // of the scatters of dC and dP (SortRows), by the rows' ids and by their
 // positions; with RoPE there is no P, and no order of positions.
-func (g *Model) order(a acts, t int, w []float32, total float64) {
-	coef := a.coef.floats()
-	for r := range coef {
-		coef[r] = float32(weightOf(w, r) / total)
+func (g *Model) order(n, t int, w []float32, total float64) {
+	h := &g.host
+	h.coef = resize(h.coef, n)
+	for r := range h.coef {
+		h.coef[r] = float32(weightOf(w, r) / total)
 	}
-	SortRows(a.orderC.uint32s(), a.ids.uint32s(), g.m.Config.V)
+	h.orderC = resize(h.orderC, 2*n)
+	SortRows(h.orderC, h.ids, g.m.Config.V)
 	if g.rope != nil {
 		return
 	}
 	g.keys = g.keys[:0]
-	for r := range coef {
+	for r := range n {
 		g.keys = append(g.keys, uint32(r%t))
 	}
-	SortRows(a.orderP.uint32s(), g.keys, t)
+	h.orderP = resize(h.orderP, 2*n)
+	SortRows(h.orderP, g.keys, t)
 }
 
 // weightOf is the weight of row r, w[r], or 1 for w nil.
@@ -472,14 +538,18 @@ func weighted(losses, w []float32, total float64) float64 {
 }
 
 // losses runs the windows of the batch b forward and returns the loss of
-// each row it scores, in the order of its rows, a view of the model's buffer
-// until its next pass. Panics for a window or a target outside [0, V).
+// each row it scores, in the order of its rows, the model's own until its
+// next pass. Panics for a window or a target outside [0, V).
 func (g *Model) losses(b *gpt.Batch) []float32 {
 	g.windows("evaluation", b.IDs, b.T)
 	below("evaluation", "target", b.Targets, g.m.Config.V)
 	a := g.eval(b.IDs, b.T, len(b.Rows))
-	g.run(func(bt *metal.Batch) { g.rows(bt, a, b.T, b.Rows, b.Targets) })
-	return a.loss.floats()
+	var losses []float32
+	g.run(func(bt *Batch) {
+		g.rows(bt, a, b.T, b.Rows, b.Targets)
+		losses = bt.results(a.loss, &g.host.loss)
+	})
+	return losses
 }
 
 // mean is the mean of xs, summed in float64 in order.
@@ -491,15 +561,16 @@ func mean[F float32 | float64](xs []F) float64 {
 	return sum / float64(len(xs))
 }
 
-// run records a pass into one batch by record, and runs it (D9), keeping
-// what it took in g.last. A failed batch, which no kernel of the package
-// makes, panics with Metal's error. If record panics, the batch still ends,
-// running what it recorded, so that the goroutine's thread and pool are left
-// as Begin found them. Under a profile's g.only the batch records only the
-// dispatches it keeps (metal.Batch.Only).
-func (g *Model) run(record func(b *metal.Batch)) {
+// run records a pass into one batch, the upload of the weights and then
+// record, and runs it (D9), keeping what it took in g.last. A
+// failed batch, which no kernel of the package makes, panics with the
+// device's error. If record panics, the batch still ends, running what it
+// recorded, so that the goroutine's thread and pool are left as Begin found
+// them. Under a profile's g.only the batch records only the dispatches it
+// keeps (Batch.Only).
+func (g *Model) run(record func(b *Batch)) {
 	start := time.Now()
-	b := g.ctx.dev.Begin()
+	b := g.ctx.Begin()
 	b.Only(g.only)
 	ended := false
 	defer func() {
@@ -507,6 +578,7 @@ func (g *Model) run(record func(b *metal.Batch)) {
 			b.End()
 		}
 	}()
+	g.weights.up(b)
 	record(b)
 	ended = true
 	recorded := time.Now()
@@ -519,15 +591,16 @@ func (g *Model) run(record func(b *metal.Batch)) {
 
 // check panics after Release, and unless every parameter of the gpt.Model
 // still lies where NewModel put it (D8): as many parameters as it moved,
-// whose W.Data and Grad.Data are the slices of the two buffers at their
-// offsets, of the lengths it moved. A slice cut short, or nil, fails as one
-// moved elsewhere does. A parameter replaced by one over the same slices
-// passes, since the GPU reads the numbers the CPU does, which is all D8 asks.
+// whose W.Data and Grad.Data are the slices of the two mirrors' host's sides
+// at their offsets, of the lengths it moved. A slice cut short, or nil, fails
+// as one moved elsewhere does. A parameter replaced by one over the same
+// slices passes, since the GPU reads the numbers the CPU does, which is all
+// D8 asks.
 func (g *Model) check() {
-	if g.weights == nil {
+	if g.weights.buf == nil {
 		panic("gpu: a pass of the model after its Release")
 	}
-	w, gr := g.weights.Floats(), g.grads.Floats()
+	w, gr := g.weights.host, g.grads.host
 	ps := g.m.Params()
 	if moved := len(g.offs) - 1; len(ps) != moved {
 		panic(fmt.Sprintf("gpu: parameter count %d, and %d when NewModel moved them (D8)", len(ps), moved))
@@ -583,7 +656,7 @@ func below(what, kind string, xs []int, limit int) {
 // (normalize); φ GELU, or SwiGLU with Config.Act "swiglu" (activate); and
 // with Config.Pos "rope" E = C[x], with no P, and the Q and K columns of qkv
 // turned in place before the scores read them.
-func (g *Model) stream(b *metal.Batch, a acts, t int) Mat {
+func (g *Model) stream(b *Batch, a acts, t int) Mat {
 	c, ctx := g.m.Config, g.ctx
 	if g.rope != nil {
 		ctx.Gather(b, a.x, g.tok, a.ids)
@@ -623,7 +696,7 @@ func (g *Model) stream(b *metal.Batch, a acts, t int) Mat {
 
 // normalize records the norm n of x into y, with its x̂ and r: LayerNorm, or
 // RMSNorm for an n of an nn.RMSNorm.
-func (g *Model) normalize(b *metal.Batch, n norm, y, xhat, r, x Mat) {
+func (g *Model) normalize(b *Batch, n norm, y, xhat, r, x Mat) {
 	if n.rms {
 		g.ctx.RMSNorm(b, y, xhat, r, x, n.g)
 		return
@@ -635,7 +708,7 @@ func (g *Model) normalize(b *metal.Batch, n norm, y, xhat, r, x Mat) {
 // layernorm_backward or rmsnorm_backward: the gradients of its parameters are
 // column sums, which the backward pass sums at its end (normSums). It checks
 // and panics as LayerNormBackward does for dx and its inputs.
-func (g *Model) normDx(b *metal.Batch, n norm, dx, dy, xhat, r Mat) {
+func (g *Model) normDx(b *Batch, n norm, dx, dy, xhat, r Mat) {
 	p := g.ctx.layerNormBackward
 	if n.rms {
 		p = g.ctx.rmsNormBackward
@@ -657,7 +730,7 @@ func (g *Model) normSums(n norm, dy, xhat Mat) []Sum {
 // activate records the MLP's activation f = φ(h): GELU, which may work in
 // place, or SwiGLU with Config.Act "swiglu", which takes the 2h columns of h
 // to the h of f.
-func (g *Model) activate(b *metal.Batch, f, h Mat) {
+func (g *Model) activate(b *Batch, f, h Mat) {
 	if g.m.Config.Act == gpt.ActSwiGLU {
 		g.ctx.SwiGLU(b, f, h)
 		return
@@ -667,7 +740,7 @@ func (g *Model) activate(b *metal.Batch, f, h Mat) {
 
 // activateBackward records the gradient of activate's h for df, into dh,
 // which may be h itself.
-func (g *Model) activateBackward(b *metal.Batch, dh, df, h Mat) {
+func (g *Model) activateBackward(b *Batch, dh, df, h Mat) {
 	if g.m.Config.Act == gpt.ActSwiGLU {
 		g.ctx.SwiGLUBackward(b, dh, df, h)
 		return
@@ -706,7 +779,7 @@ func (g *Model) activateBackward(b *metal.Batch, dh, df, h Mat) {
 // CPU's bits on the same inputs (derivation 8); the norms', the activations',
 // RoPE's and the softmax's gradients lie within derivation 10's bounds of
 // the CPU's, and of tasks/11-modern.md's.
-func (g *Model) backward(b *metal.Batch, a acts, t int) {
+func (g *Model) backward(b *Batch, a acts, t int) {
 	c, ctx := g.m.Config, g.ctx
 	_, kv := c.KV()
 	dxs := []Mat{a.de} // the stream's gradient below each block, and above the last: dE, then each layer's dy
@@ -770,7 +843,7 @@ func (g *Model) backward(b *metal.Batch, a acts, t int) {
 // grad is the matrix of the gradient of m, a parameter's matrix in the
 // weights' buffer: the same place in the gradients' (D8).
 func (g *Model) grad(m Mat) Mat {
-	m.Buf = g.grads
+	m.Buf = g.grads.buf
 	return m
 }
 
@@ -818,7 +891,7 @@ func sum(j int) float32 {
 // matmul records a product of the model's passes: MatMul, or with
 // Config.BF16 MatMulBF16, whose operands round to bf16 as they load (D12 of
 // tasks/11-modern.md), every product of the CPU's model's with it.
-func (g *Model) matmul(b *metal.Batch, dst, a Mat, ta bool, bm Mat, tb bool, alpha, beta float32) {
+func (g *Model) matmul(b *Batch, dst, a Mat, ta bool, bm Mat, tb bool, alpha, beta float32) {
 	if g.m.Config.BF16 {
 		g.ctx.MatMulBF16(b, dst, a, ta, bm, tb, alpha, beta)
 		return
@@ -828,7 +901,7 @@ func (g *Model) matmul(b *metal.Batch, dst, a Mat, ta bool, bm Mat, tb bool, alp
 
 // linear records y = x·W + b, nn.Linear's Forward, whose bits MatMul and
 // AddBias give (step 5).
-func (g *Model) linear(b *metal.Batch, y, x Mat, l linear) {
+func (g *Model) linear(b *Batch, y, x Mat, l linear) {
 	g.matmul(b, y, x, false, l.w, false, 1, 0)
 	g.ctx.AddBias(b, y, l.b)
 }
@@ -837,7 +910,7 @@ func (g *Model) linear(b *metal.Batch, y, x Mat, l linear) {
 // forward: u = x·A into u (n×r), and y = fl(y + fl(s·(u·B))), the product at
 // α = s and β = 1, whose kernel rounds α·Σ and then β·C + it once (step 12
 // of tasks/12-finetune.md). Nothing without a LoRA.
-func (g *Model) adapt(b *metal.Batch, y, x, u Mat, l linear) {
+func (g *Model) adapt(b *Batch, y, x, u Mat, l linear) {
 	if !l.lora() {
 		return
 	}
@@ -850,7 +923,7 @@ func (g *Model) adapt(b *metal.Batch, y, x, u Mat, l linear) {
 // forward pass: dU = fl(s·(dy·Bᵀ)) into du (n×r), then dB += fl(s·(uᵀ·dy))
 // and dA += xᵀ·dU into the gradients' buffer. It comes before the Linear's
 // dX, which may take x's place. Nothing without a LoRA.
-func (g *Model) adaptBackward(b *metal.Batch, l linear, x, dy, u, du Mat) {
+func (g *Model) adaptBackward(b *Batch, l linear, x, dy, u, du Mat) {
 	if !l.lora() {
 		return
 	}
@@ -861,24 +934,28 @@ func (g *Model) adaptBackward(b *metal.Batch, l linear, x, dy, u, du Mat) {
 
 // adaptDx records dx += dU·Aᵀ, after the Linear's dx = dy·Wᵀ, for du,
 // adaptBackward's dU. Nothing without a LoRA.
-func (g *Model) adaptDx(b *metal.Batch, l linear, dx, du Mat) {
+func (g *Model) adaptDx(b *Batch, l linear, dx, du Mat) {
 	if !l.lora() {
 		return
 	}
 	g.matmul(b, dx, du, false, l.a, true, 1, 1)
 }
 
-// rows records the pass of the windows of t ids in a.ids, and the given
-// rows of Y through the head into a.z (k×V), and, if targets is not nil,
-// each row's loss into a.loss (1×k). The rows and targets go into the
-// model's buffers here, before the kernels that read them are recorded.
-func (g *Model) rows(b *metal.Batch, a acts, t int, rows, targets []int) {
-	put(a.rows, rows)
+// rows records the pass of the windows of t ids staged for a.ids, and the
+// given rows of Y through the head into a.z (k×V), and, if targets is not
+// nil, each row's loss into a.loss (1×k), with the uploads of all three.
+func (g *Model) rows(b *Batch, a acts, t int, rows, targets []int) {
+	h := &g.host
+	h.rows, h.targets = appendIDs(h.rows[:0], rows), appendIDs(h.targets[:0], targets)
+	b.UploadIDs(a.ids, h.ids)
+	b.UploadIDs(a.rows, h.rows)
+	if targets != nil {
+		b.UploadIDs(a.targets, h.targets)
+	}
 	y := g.stream(b, a, t)
 	g.ctx.Gather(b, a.picked, y, a.rows)
 	g.matmul(b, a.z, a.picked, false, g.head, true, 1, 0)
 	if targets != nil {
-		put(a.targets, targets)
 		g.ctx.CrossEntropy(b, a.loss, a.z, a.targets)
 	}
 }

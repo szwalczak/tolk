@@ -6,7 +6,6 @@ import (
 	"slices"
 	"testing"
 
-	"tolk/internal/metal"
 	"tolk/internal/nn"
 	"tolk/internal/tensor"
 	"tolk/internal/testutil"
@@ -121,7 +120,7 @@ func TestLayerNorm(t *testing.T) {
 			copy(unit.Gain.Grad.Data, a.f(10))
 			copy(unit.Bias.Grad.Data, a.f(11))
 			wantDX := unit.Backward(tensorOf(a.f(6), n, d))
-			a.run(t, c, func(b *metal.Batch) {
+			a.run(t, c, func(b *Batch) {
 				c.LayerNorm(b, m[3], m[4], m[5], m[0], m[1], m[2])
 				c.LayerNormBackward(b, m[9], m[10], m[11], m[6], m[7], m[8], m[1])
 			})
@@ -170,14 +169,14 @@ func TestLayerNormGradCheck(t *testing.T) {
 	}
 	clear(a.f(8))
 	clear(a.f(9))
-	forward := func(b *metal.Batch) { c.LayerNorm(b, m[3], m[4], m[5], m[0], m[1], m[2]) }
-	b := c.Device().Begin()
+	forward := func(b *Batch) { c.LayerNorm(b, m[3], m[4], m[5], m[0], m[1], m[2]) }
+	b := begin(c, a.mem)
 	forward(b)
 	c.LayerNormBackward(b, m[7], m[8], m[9], m[6], m[4], m[5], m[1])
-	end(t, b)
+	finish(t, b, a.mem)
 	g := [3][]float32{slices.Clone(a.f(7)), slices.Clone(a.f(8)), slices.Clone(a.f(9))}
 	for k, name := range []string{"x", "γ", "β"} {
-		err := gradCheck(t, c, forward, nil, a.f(3), a.f(6), a.f(k), g[k], testutil.GradStep32)
+		err := gradCheck(t, c, a, forward, nil, a.f(3), a.f(6), a.f(k), g[k], testutil.GradStep32)
 		t.Logf("%s: error %.3g", name, err)
 		if !(err <= testutil.GradTol32) {
 			t.Errorf("LayerNormBackward against LayerNorm in %s: error %g, want %g at most", name, err, testutil.GradTol32)
@@ -271,7 +270,7 @@ func TestRMSNorm(t *testing.T) {
 			copy(unit.Gain.W.Data, a.f(1)) // its forward is done: x̂ and r do not depend on γ
 			copy(unit.Gain.Grad.Data, a.f(9))
 			wantDX := unit.Backward(tensorOf(a.f(5), n, d))
-			a.run(t, c, func(b *metal.Batch) {
+			a.run(t, c, func(b *Batch) {
 				c.RMSNorm(b, m[2], m[3], m[4], m[0], m[1])
 				c.RMSNormBackward(b, m[8], m[9], m[5], m[6], m[7], m[1])
 			})
@@ -321,14 +320,14 @@ func TestRMSNormGradCheck(t *testing.T) {
 		a.normal(i, r, 1)
 	}
 	clear(a.f(7))
-	forward := func(b *metal.Batch) { c.RMSNorm(b, m[2], m[3], m[4], m[0], m[1]) }
-	b := c.Device().Begin()
+	forward := func(b *Batch) { c.RMSNorm(b, m[2], m[3], m[4], m[0], m[1]) }
+	b := begin(c, a.mem)
 	forward(b)
 	c.RMSNormBackward(b, m[6], m[7], m[5], m[3], m[4], m[1])
-	end(t, b)
+	finish(t, b, a.mem)
 	g := [2][]float32{slices.Clone(a.f(6)), slices.Clone(a.f(7))}
 	for k, name := range []string{"x", "γ"} {
-		err := gradCheck(t, c, forward, nil, a.f(2), a.f(5), a.f(k), g[k], testutil.GradStep32)
+		err := gradCheck(t, c, a, forward, nil, a.f(2), a.f(5), a.f(k), g[k], testutil.GradStep32)
 		t.Logf("%s: error %.3g", name, err)
 		if !(err <= testutil.GradTol32) {
 			t.Errorf("RMSNormBackward against RMSNorm in %s: error %g, want %g at most", name, err, testutil.GradTol32)
@@ -401,7 +400,7 @@ func TestSoftmax(t *testing.T) {
 				}
 			}
 			scores, da := slices.Clone(a.f(0)), slices.Clone(a.f(1))
-			a.run(t, c, func(b *metal.Batch) {
+			a.run(t, c, func(b *Batch) {
 				c.Softmax(b, m[0])
 				c.SoftmaxBackward(b, m[1], m[0])
 				c.Softmax(b, m[2])
@@ -443,7 +442,7 @@ func TestSoftmax(t *testing.T) {
 		for i := range 7 {
 			copy(a.f(1)[i*33:i*33+7], a.f(0)[i*7:i*7+7])
 		}
-		a.run(t, c, func(b *metal.Batch) { c.Softmax(b, a.mats[0]); c.Softmax(b, a.mats[1]) })
+		a.run(t, c, func(b *Batch) { c.Softmax(b, a.mats[0]); c.Softmax(b, a.mats[1]) })
 		for i := range 7 {
 			sameFloats(t, fmt.Sprintf("row %d at t = 33", i), a.f(1)[i*33:i*33+i+1], a.f(0)[i*7:i*7+i+1])
 		}
@@ -463,14 +462,14 @@ func TestSoftmaxGradCheck(t *testing.T) {
 	a.normal(1, r, 1)
 	scores := slices.Clone(a.f(0))
 	set := func() { copy(a.f(0), scores) }
-	b := c.Device().Begin()
+	b := begin(c, a.mem)
 	c.Softmax(b, a.mats[0])
-	end(t, b)
+	finish(t, b, a.mem)
 	copy(a.f(2), a.f(1))
-	b = c.Device().Begin()
+	b = begin(c, a.mem)
 	c.SoftmaxBackward(b, a.mats[2], a.mats[0])
-	end(t, b)
-	err := gradCheck(t, c, func(b *metal.Batch) { c.Softmax(b, a.mats[0]) }, set, a.f(0), a.f(1), scores, a.f(2), testutil.GradStep32)
+	finish(t, b, a.mem)
+	err := gradCheck(t, c, a, func(b *Batch) { c.Softmax(b, a.mats[0]) }, set, a.f(0), a.f(1), scores, a.f(2), testutil.GradStep32)
 	t.Logf("the scores: error %.3g", err)
 	if !(err <= testutil.GradTol32) {
 		t.Errorf("SoftmaxBackward against Softmax: error %g, want %g at most", err, testutil.GradTol32)
@@ -548,7 +547,7 @@ func TestCrossEntropy(t *testing.T) {
 				var ce nn.CrossEntropy
 				wantLoss = ce.AppendLosses(nil, z, ys)
 			}
-			a.run(t, c, func(b *metal.Batch) {
+			a.run(t, c, func(b *Batch) {
 				c.CrossEntropyGrad(b, m[3], m[4], m[0], m[1], m[2])
 				c.CrossEntropy(b, m[5], m[0], m[1])
 				c.CrossEntropyGrad(b, m[7], m[6], m[6], m[1], m[2])
@@ -588,10 +587,10 @@ func TestCrossEntropyGradCheck(t *testing.T) {
 		a.u(1)[i] = uint32(r.IntN(v))
 		a.f(2)[i] = float32(r.Float64())
 	}
-	b := c.Device().Begin()
+	b := begin(c, a.mem)
 	c.CrossEntropyGrad(b, m[3], m[4], m[0], m[1], m[2])
-	end(t, b)
-	err := gradCheck(t, c, func(b *metal.Batch) { c.CrossEntropy(b, m[3], m[0], m[1]) }, nil,
+	finish(t, b, a.mem)
+	err := gradCheck(t, c, a, func(b *Batch) { c.CrossEntropy(b, m[3], m[0], m[1]) }, nil,
 		a.f(3), a.f(2), a.f(0), a.f(4), testutil.GradStep32)
 	t.Logf("the logits: error %.3g", err)
 	if !(err <= testutil.GradTol32) {

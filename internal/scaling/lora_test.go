@@ -17,6 +17,7 @@ import (
 	"tolk/internal/gpt"
 	"tolk/internal/gpt2"
 	"tolk/internal/gpu"
+	"tolk/internal/gpu/gputest"
 	"tolk/internal/plot"
 	"tolk/internal/recipe"
 	"tolk/internal/tensor"
@@ -463,7 +464,7 @@ func TestRowsMove(t *testing.T) {
 // but the chat tokens' rows of C, and the adapters; the read-back; and
 // mergeCheck on the checkpoint.
 func TestHarnessLoRA(t *testing.T) {
-	ctx := gpuContext(t)
+	ctx := gputest.Context(t)
 	dir := tinyChat(t, tinyConvs)
 	r := tinyTune(false)
 	r.LoRA = 4

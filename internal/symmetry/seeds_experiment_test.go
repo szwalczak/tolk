@@ -13,6 +13,7 @@ import (
 
 	"tolk/internal/gpt"
 	"tolk/internal/gpu"
+	"tolk/internal/gpu/gputest"
 	"tolk/internal/plot"
 	"tolk/internal/recipe"
 	"tolk/internal/tensor"
@@ -343,7 +344,7 @@ func TestSeedsModulo(t *testing.T) {
 	c := runs[0].end.Config
 	t.Logf("loaded in %v: %+v; %d positions of base10's val; ln V = %.4f, the unigram's loss %.4f",
 		time.Since(start).Round(time.Second), c, len(pos), math.Log(float64(c.V)), unigram(corpus, pos))
-	ctx := gpuOrNil(t)
+	ctx := gputest.OrNil(t)
 	p := newPather(t, ctx, c, corpus.IDs, pos)
 	defer p.done()
 	var befores, afters [][]float64

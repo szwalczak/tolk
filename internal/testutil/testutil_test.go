@@ -514,3 +514,19 @@ func TestOASSTDir(t *testing.T) {
 		t.Errorf("the file reads %q, %v; want %q", b, err, file)
 	}
 }
+
+// TestGPURequired: a missing GPU fails a test under LLM_GPU_REQUIRED=1, and
+// under nothing else.
+func TestGPURequired(t *testing.T) {
+	for env, fails := range map[string]bool{"1": true, "0": false, "": false} {
+		t.Setenv("LLM_GPU_REQUIRED", env)
+		var r recorder
+		func() {
+			defer func() { recover() }() // recorder.Fatal's
+			GPURequired(&r, errors.New("no GPU"))
+		}()
+		if r.failed != fails {
+			t.Errorf("LLM_GPU_REQUIRED=%q: failed %v, want %v", env, r.failed, fails)
+		}
+	}
+}

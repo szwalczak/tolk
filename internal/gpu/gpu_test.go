@@ -4,17 +4,20 @@ import (
 	"errors"
 	"testing"
 	"time"
+	"unsafe"
 
-	"tolk/internal/metal"
+	"tolk/internal/testutil"
 )
 
 // testContext returns the package's Context, and skips t where there is no
-// Metal (D3), as tests without data skip. Any other error, such as a kernel
-// that does not compile, fails t.
+// GPU (D3), as tests without data skip, unless LLM_GPU_REQUIRED=1
+// (testutil.GPURequired). Any other error, such as a kernel that does not
+// compile, fails t.
 func testContext(t testing.TB) *Context {
 	t.Helper()
 	c, err := New()
-	if errors.Is(err, metal.ErrUnsupported) {
+	if errors.Is(err, ErrNoDevice) {
+		testutil.GPURequired(t, err)
 		t.Skip(err)
 	}
 	if err != nil {
@@ -23,8 +26,50 @@ func testContext(t testing.TB) *Context {
 	return c
 }
 
+// testBuffer is a buffer of the device and the host's side of it, its
+// float32s host and, over the same memory, its uint32s u. begin uploads it
+// and finish downloads it, whole, so that a test reads and writes the host's
+// side alone, whatever the device (D12 of tasks/12b-cuda.md).
+type testBuffer struct {
+	mirror
+	u []uint32
+}
+
+// newTestBuffer returns a testBuffer of n float32s, zeroed, which t's cleanup
+// releases.
+func newTestBuffer(t testing.TB, c *Context, n int) *testBuffer {
+	m := c.newMirror(n)
+	t.Cleanup(m.buf.Release)
+	return &testBuffer{m, unsafe.Slice((*uint32)(unsafe.Pointer(&m.host[0])), n)}
+}
+
+// whole is the buffer as a kernel's argument.
+func (m *testBuffer) whole() argument { return rangeOf(m.buf, 0, m.buf.Len()) }
+
+// begin begins a batch that uploads each buffer of bs, as uint32s, since a
+// batch checks the indices that it uploaded as such.
+func begin(c *Context, bs ...*testBuffer) *Batch {
+	b := c.Begin()
+	for _, m := range bs {
+		b.UploadIDs(m.all(), m.u)
+	}
+	return b
+}
+
+// finish downloads each buffer of bs, if the batch b has dispatched anything,
+// and ends b.
+func finish(t testing.TB, b *Batch, bs ...*testBuffer) time.Duration {
+	t.Helper()
+	for _, m := range bs {
+		if b.stage != uploading {
+			m.down(b)
+		}
+	}
+	return end(t, b)
+}
+
 // end ends the batch b, and fails t with its error.
-func end(t testing.TB, b *metal.Batch) time.Duration {
+func end(t testing.TB, b *Batch) time.Duration {
 	t.Helper()
 	gpu, err := b.End()
 	if err != nil {
@@ -34,16 +79,17 @@ func end(t testing.TB, b *metal.Batch) time.Duration {
 }
 
 // TestNew: New opens the GPU and compiles the kernels once a process, so a
-// second call returns the same Context, on metal.Default's device. Where
-// there is no Metal its error is metal.ErrUnsupported (D3). The plain kernel
+// second call returns the same Context, on a device with a name. Where
+// there is no GPU its error is ErrNoDevice (D3). The plain kernel
 // has SIMD groups of 32, and takes the threadgroup that MatMul gives it; so
 // does each kernel of step 5, the threadgroup of group.
 func TestNew(t *testing.T) {
 	c, err := New()
-	if errors.Is(err, metal.ErrUnsupported) {
+	if errors.Is(err, ErrNoDevice) {
 		if c != nil {
 			t.Errorf("New() = %v, %v, want nil with the error", c, err)
 		}
+		testutil.GPURequired(t, err)
 		t.Skip(err)
 	}
 	if err != nil {
@@ -52,8 +98,8 @@ func TestNew(t *testing.T) {
 	if again, _ := New(); again != c {
 		t.Error("a second New made another Context")
 	}
-	if d, _ := metal.Default(); c.Device() != d {
-		t.Error("the Context's device is not metal.Default's")
+	if c.Device() == "" {
+		t.Error("the Context's device has no name")
 	}
 	if p := c.plain; p.Width() != 32 || p.MaxThreads() < plainCols*plainRows {
 		t.Errorf("matmul_plain: width %d, %d threads at most, want 32 and %d or more",

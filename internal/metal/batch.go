@@ -14,11 +14,10 @@ import (
 // autoreleased, and the scope's pop at End releases them. So a batch is used
 // from the goroutine that began it, and ended there, once.
 type Batch struct {
-	cb    id                                    // the MTLCommandBuffer, autoreleased into scope's pool; 0 once ended
-	enc   id                                    // its MTLComputeCommandEncoder, a serial one, autoreleased too
-	scope pool                                  // pushed by Begin, popped by End
-	keep  []*Buffer                             // the buffers of its dispatches, whose memory the GPU uses until End
-	only  func(name string, groups [3]int) bool // the dispatches it records (Only); nil: all
+	cb    id        // the MTLCommandBuffer, autoreleased into scope's pool; 0 once ended
+	enc   id        // its MTLComputeCommandEncoder, a serial one, autoreleased too
+	scope pool      // pushed by Begin, popped by End
+	keep  []*Buffer // the buffers of its dispatches, whose memory the GPU uses until End
 }
 
 var (
@@ -126,21 +125,12 @@ func (d *Device) Begin() *Batch {
 	return &Batch{cb: cb, enc: id(send(cb, selComputeCommandEncoder)), scope: scope}
 }
 
-// Only makes b record, from its next Dispatch on, only the dispatches for
-// which keep returns true, given the pipeline's name and the grid's
-// threadgroups; Dispatch checks the others as it checks any, and drops them.
-// A profile times each kind of kernel of a pass alone this way, by the GPU's
-// clock of a batch that holds that kind alone (step 8 of tasks/10b-gpu.md).
-// A nil keep records every dispatch, as a batch does from Begin.
-func (b *Batch) Only(keep func(name string, groups [3]int) bool) { b.only = keep }
-
 // Dispatch records a dispatch of the pipeline p: a grid of groups
 // threadgroups, of threads threads each, in up to three dimensions, with
 // args bound at the indices 0, 1, … of the kernel's arguments. The grid
 // covers whole threadgroups, so a kernel bounds its own indices (D13): an
 // index past its data is stored with no error (Reference values). The
-// kernel runs at End, after the dispatches before it. A dispatch that Only
-// leaves out is checked, and not recorded.
+// kernel runs at End, after the dispatches before it.
 //
 // It panics, before Metal sees them (D2):
 //   - after End;
@@ -172,9 +162,6 @@ func (b *Batch) Dispatch(p *Pipeline, groups, threads [3]int, args ...Arg) {
 		case len(a.bytes) == 0:
 			panic("metal: an argument that neither Buf nor Bytes made")
 		}
-	}
-	if b.only != nil && !b.only(p.name, groups) {
-		return
 	}
 	send(b.enc, selSetComputePipelineState, uintptr(p.pso))
 	for i, a := range args {

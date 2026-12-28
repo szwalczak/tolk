@@ -45,34 +45,34 @@ func TestMatMulBF16(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			pl, buf, isC := operands(t, c, tt.ps)
-			u, f := buf.Uint32s(), buf.Floats()
+			u, f := buf.u, buf.host
 			before := slices.Clone(u)
-			copyOf := func(round bool) ([]placed, []uint32) {
-				cp := c.Device().NewBuffer(4 * len(u))
-				t.Cleanup(cp.Release)
-				copy(cp.Uint32s(), u)
-				g, q := cp.Floats(), slices.Clone(pl)
+			copyOf := func(round bool) ([]placed, *testBuffer) {
+				cp := newTestBuffer(t, c, len(u))
+				copy(cp.u, u)
+				g, q := cp.host, slices.Clone(pl)
 				for i := range q {
 					p := &q[i]
-					p.a.Buf, p.b.Buf, p.c.Buf = cp, cp, cp
+					p.a.Buf, p.b.Buf, p.c.Buf = cp.buf, cp.buf, cp.buf
 					for _, m := range []Mat{p.a, p.b} {
 						if round {
 							each(m, func(i1, i2, i, j int) { x := at(m, i1, i2, i, j); g[x] = tensor.RoundBF16(g[x]) })
 						}
 					}
 				}
-				return q, cp.Uint32s()
+				return q, cp
 			}
-			rounded, ur := copyOf(true)
-			plain, up := copyOf(false)
-			b := c.Device().Begin()
+			rounded, onRounded := copyOf(true)
+			plain, onPlain := copyOf(false)
+			ur, up := onRounded.u, onPlain.u
+			b := begin(c, buf, onRounded, onPlain)
 			for i, p := range pl {
 				c.MatMulBF16(b, p.c, p.a, p.ta, p.b, p.tb, p.alpha, p.beta)
 				r, q := rounded[i], plain[i]
 				c.MatMul(b, r.c, r.a, r.ta, r.b, r.tb, r.alpha, r.beta)
 				c.MatMul(b, q.c, q.a, q.ta, q.b, q.tb, q.alpha, q.beta)
 			}
-			end(t, b)
+			finish(t, b, buf, onRounded, onPlain)
 			var entries, differ int
 			for i := range u {
 				switch {
@@ -123,16 +123,14 @@ func TestMatMulBF16Special(t *testing.T) {
 		0x7F800001, 0x7F807FFF, // NaNs whose payload is in the low half alone
 	}
 	n := len(bits)
-	buf := c.Device().NewBuffer(4 * (2*n + 1))
-	t.Cleanup(buf.Release)
-	u := buf.Uint32s()
-	copy(u, bits)
-	u[n] = math.Float32bits(1)
-	b := c.Device().Begin()
-	c.MatMulBF16(b, Dense(buf, n+1, n, 1), Dense(buf, 0, n, 1), false, Dense(buf, n, 1, 1), false, 1, 0)
-	end(t, b)
+	buf := newTestBuffer(t, c, 2*n+1)
+	copy(buf.u, bits)
+	buf.host[n] = 1
+	b := begin(c, buf)
+	c.MatMulBF16(b, Dense(buf.buf, n+1, n, 1), Dense(buf.buf, 0, n, 1), false, Dense(buf.buf, n, 1, 1), false, 1, 0)
+	finish(t, b, buf)
 	for i, x := range bits {
-		f, got := math.Float32frombits(x), buf.Floats()[n+1+i]
+		f, got := math.Float32frombits(x), buf.host[n+1+i]
 		want := tensor.RoundBF16(f)
 		if math.IsNaN(float64(f)) && !math.IsNaN(float64(got)) || !math.IsNaN(float64(f)) && math.Float32bits(got) != math.Float32bits(want) {
 			t.Errorf("%#08x: bf(a)·1 is %#08x (%g), want RoundBF16's %#08x (%g)", x, math.Float32bits(got), got, math.Float32bits(want), want)

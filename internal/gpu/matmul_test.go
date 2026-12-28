@@ -9,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"tolk/internal/metal"
 	"tolk/internal/tensor"
 	"tolk/internal/testutil"
 )
@@ -173,7 +172,7 @@ func exact(p placed, f []float32, c0 float32, i1, i2, i, j int) (want, bound flo
 
 // mulFunc is a kernel of MatMul's contract: the plain one of step 3, and
 // step 4's.
-type mulFunc func(b *metal.Batch, dst, a Mat, ta bool, bm Mat, tb bool, alpha, beta float32)
+type mulFunc func(b *Batch, dst, a Mat, ta bool, bm Mat, tb bool, alpha, beta float32)
 
 // kernel is a mulFunc with its name, for a subtest.
 type kernel struct {
@@ -202,14 +201,14 @@ func checkProducts(t *testing.T, c *Context, mul mulFunc, ps []product) ([]place
 	t.Helper()
 	pl, buf, isC := operands(t, c, ps)
 	size := len(isC)
-	f, u := buf.Floats(), buf.Uint32s()
+	f, u := buf.host, buf.u
 	before := slices.Clone(u)
 	run := func() time.Duration {
-		b := c.Device().Begin()
+		b := begin(c, buf)
 		for _, p := range pl {
 			mul(b, p.c, p.a, p.ta, p.b, p.tb, p.alpha, p.beta)
 		}
-		return end(t, b)
+		return finish(t, b, buf)
 	}
 	gpu := run()
 	first := slices.Clone(u)
@@ -258,12 +257,11 @@ func checkProducts(t *testing.T, c *Context, mul mulFunc, ps []product) ([]place
 // read at β = 0 gives a NaN. It returns the products, with the buffer in
 // each Mat, the buffer, which t's cleanup releases, and which of its
 // float32s are an entry of a C.
-func operands(t *testing.T, c *Context, ps []product) ([]placed, *metal.Buffer, []bool) {
+func operands(t *testing.T, c *Context, ps []product) ([]placed, *testBuffer, []bool) {
 	t.Helper()
 	pl, size := place(ps)
-	buf := c.Device().NewBuffer(4 * size)
-	t.Cleanup(buf.Release)
-	f, u := buf.Floats(), buf.Uint32s()
+	buf := newTestBuffer(t, c, size)
+	f, u := buf.host, buf.u
 	for i := range u {
 		u[i] = canary
 	}
@@ -271,7 +269,7 @@ func operands(t *testing.T, c *Context, ps []product) ([]placed, *metal.Buffer, 
 	r := tensor.NewRNG(1)
 	for i := range pl {
 		p := &pl[i]
-		p.a.Buf, p.b.Buf, p.c.Buf = buf, buf, buf
+		p.a.Buf, p.b.Buf, p.c.Buf = buf.buf, buf.buf, buf.buf
 		for _, m := range []Mat{p.a, p.b} {
 			each(m, func(i1, i2, i, j int) { f[at(m, i1, i2, i, j)] = float32(r.Normal()) })
 		}
@@ -452,13 +450,11 @@ func isCPU(t *testing.T, c *Context, mul mulFunc, ps []product) {
 // entry spans nothing, even with rows wider than their entries.
 func TestMatMulChecks(t *testing.T) {
 	c := testContext(t)
-	buf, other := c.Device().NewBuffer(4*100), c.Device().NewBuffer(4*100)
-	t.Cleanup(buf.Release)
-	t.Cleanup(other.Release)
+	buf, other := newTestBuffer(t, c, 100).buf, newTestBuffer(t, c, 100).buf
 	a, bm, dst := Dense(buf, 0, 2, 3), Dense(buf, 6, 3, 4), Dense(buf, 18, 2, 4)
 	with := func(m Mat, f func(*Mat)) Mat { f(&m); return m }
 	batch := func(m Mat, n1, n2 int) Mat { m.N1, m.N2 = n1, n2; return m }
-	b := c.Device().Begin()
+	b := c.Begin()
 	for _, tt := range []struct {
 		name, prefix string
 		dst, a, b    Mat
@@ -602,23 +598,30 @@ var benchProducts = slices.Concat(
 	passProducts("GPT-2", 12, 1, 1024, 768, 12, 50257, 512, false),
 )
 
+// sevens fills a product's operands with small integers, whose products and
+// sums are exact.
+func sevens(i int) float32 { return float32(i%7) - 3 }
+
 // operands are p's A, B and C, dense, each in a buffer of its own that b's
 // cleanup releases, with A and B stored transposed where p says, and the
-// matrices of a batch one after another. A and B hold small integers, whose
-// products and sums are exact.
-func (p benchProduct) operands(b testing.TB, c *Context) (a, bm, dst Mat) {
+// matrices of a batch one after another, and out, C's buffer. Entry i of each
+// buffer is fill(i), on the device too.
+func (p benchProduct) operands(b testing.TB, c *Context, fill func(i int) float32) (a, bm, dst Mat, out *testBuffer) {
 	ar, ac := transposed(p.m, p.k, p.ta)
 	br, bc := transposed(p.k, p.n, p.tb)
 	mat := func(rows, cols int) Mat {
-		buf := c.Device().NewBuffer(4 * p.n1 * p.n2 * rows * cols)
-		b.Cleanup(buf.Release)
-		for i, f := 0, buf.Floats(); i < len(f); i++ {
-			f[i] = float32(i%7) - 3
+		out = newTestBuffer(b, c, p.n1*p.n2*rows*cols)
+		for i := range out.host {
+			out.host[i] = fill(i)
 		}
-		return Mat{Buf: buf, Rows: rows, Cols: cols, LD: cols, N1: p.n1, N2: p.n2,
+		if err := out.load(c); err != nil {
+			b.Fatal(err)
+		}
+		return Mat{Buf: out.buf, Rows: rows, Cols: cols, LD: cols, N1: p.n1, N2: p.n2,
 			S1: p.n2 * rows * cols, S2: rows * cols}
 	}
-	return mat(ar, ac), mat(br, bc), mat(p.m, p.n)
+	a, bm, dst = mat(ar, ac), mat(br, bc), mat(p.m, p.n)
+	return a, bm, dst, out
 }
 
 // BenchmarkMatMul times the tiled kernel and the plain one on
@@ -636,10 +639,10 @@ func BenchmarkMatMul(b *testing.B) {
 		b.Run(k.name, func(b *testing.B) {
 			for _, p := range benchProducts {
 				b.Run(p.String(), func(b *testing.B) {
-					a, bm, dst := p.operands(b, c)
+					a, bm, dst, _ := p.operands(b, c, sevens)
 					var gpu time.Duration
 					for b.Loop() {
-						batch := c.Device().Begin()
+						batch := c.Begin()
 						k.mul(batch, dst, a, p.ta, bm, p.tb, 1, 0)
 						gpu += end(b, batch)
 					}

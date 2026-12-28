@@ -14,6 +14,7 @@ import (
 	"tolk/internal/gpt"
 	"tolk/internal/gpt2"
 	"tolk/internal/gpu"
+	"tolk/internal/gpu/gputest"
 	"tolk/internal/nn"
 	"tolk/internal/recipe"
 	"tolk/internal/tensor"
@@ -180,7 +181,7 @@ func TestCanWin(t *testing.T) {
 		ids += r.Hi - r.Lo
 	}
 	t.Logf("loaded in %v: %d val conversations, %d ids; the chat rows %v", time.Since(start).Round(time.Second), len(spans), ids, rows)
-	ctx := gpuOrNil(t)
+	ctx := gputest.OrNil(t)
 	for _, mc := range []struct {
 		name string
 		m    *gpt.Model

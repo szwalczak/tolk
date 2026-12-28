@@ -6,7 +6,6 @@ import (
 	"slices"
 	"testing"
 
-	"tolk/internal/metal"
 	"tolk/internal/nn"
 	"tolk/internal/tensor"
 	"tolk/internal/testutil"
@@ -38,18 +37,18 @@ func sameFloats(t *testing.T, what string, got, want []float32) {
 // gradCheck is testutil.GradCheck on the GPU: f(x) is the probe Σ r·out
 // (testutil.Probe), in float64, of the output out that rec's kernels write
 // from x, run in a batch of their own for each step. x is the input as the
-// kernels read it, which GradCheck moves, and g the gradient that the
-// backward kernel gave for dy = r. set, if not nil, puts the inputs in place
+// kernels read it, in a like out, which GradCheck moves, and g the gradient
+// that the backward kernel gave for dy = r. set, if not nil, puts the inputs in place
 // before each run, for a kernel that works in place.
-func gradCheck(t *testing.T, c *Context, rec func(b *metal.Batch), set func(), out, r, x, g []float32, h float64) float64 {
+func gradCheck(t *testing.T, c *Context, a *arena, rec func(b *Batch), set func(), out, r, x, g []float32, h float64) float64 {
 	t.Helper()
 	f := func() float64 {
 		if set != nil {
 			set()
 		}
-		b := c.Device().Begin()
+		b := begin(c, a.mem)
 		rec(b)
-		end(t, b)
+		finish(t, b, a.mem)
 		var s float64
 		for i, ri := range r {
 			s += float64(ri) * float64(out[i])
@@ -73,7 +72,7 @@ func TestAdd(t *testing.T) {
 			a.normal(1, r, 1)
 			copy(a.f(3), a.f(0))
 			want := tensor.AddInto(nil, tensorOf(a.f(0), n, d), tensorOf(a.f(1), n, d))
-			a.run(t, c, func(b *metal.Batch) {
+			a.run(t, c, func(b *Batch) {
 				c.Add(b, z, x, y)
 				c.Add(b, inPlace, inPlace, y)
 			})
@@ -116,7 +115,7 @@ func TestLinear(t *testing.T) {
 			copy(l.B.Grad.Data, a.f(6))
 			wantY := l.Forward(tensorOf(a.f(0), bs, in))
 			wantDX := l.Backward(tensorOf(a.f(3), bs, out))
-			a.run(t, c, func(b *metal.Batch) {
+			a.run(t, c, func(b *Batch) {
 				c.MatMul(b, y, x, false, w, false, 1, 0)
 				c.AddBias(b, y, bias)
 				c.MatMul(b, dw, x, true, dy, false, 1, 1)
@@ -146,10 +145,10 @@ func TestBiasGradCheck(t *testing.T) {
 	a.normal(1, r, 1)
 	a.normal(2, r, 1)
 	clear(a.f(3))
-	b := c.Device().Begin()
+	b := begin(c, a.mem)
 	c.ColSums(b, db, rm)
-	end(t, b)
-	err := gradCheck(t, c, func(b *metal.Batch) { c.AddBias(b, y, bias) }, func() { copy(a.f(0), y0) },
+	finish(t, b, a.mem)
+	err := gradCheck(t, c, a, func(b *Batch) { c.AddBias(b, y, bias) }, func() { copy(a.f(0), y0) },
 		a.f(0), a.f(2), a.f(1), a.f(3), 1)
 	t.Logf("the bias's gradient: error %.3g", err)
 	if !(err <= testutil.GradTol32) {
@@ -199,7 +198,7 @@ func TestGELU(t *testing.T) {
 			var g nn.GELU
 			wantY := g.Forward(tensorOf(a.f(0), n, d))
 			wantDX := g.Backward(tensorOf(a.f(1), n, d))
-			a.run(t, c, func(b *metal.Batch) {
+			a.run(t, c, func(b *Batch) {
 				c.GELU(b, y, x)
 				c.GELUBackward(b, dx, dy, x)
 				c.GELUBackward(b, inPlace, inPlace, x)
@@ -230,10 +229,10 @@ func TestGELUGradCheck(t *testing.T) {
 	r := tensor.NewRNG(5)
 	a.normal(0, r, 2)
 	a.normal(2, r, 1)
-	b := c.Device().Begin()
+	b := begin(c, a.mem)
 	c.GELUBackward(b, dx, rm, x)
-	end(t, b)
-	err := gradCheck(t, c, func(b *metal.Batch) { c.GELU(b, y, x) }, nil, a.f(1), a.f(2), a.f(0), a.f(3), testutil.GradStep32)
+	finish(t, b, a.mem)
+	err := gradCheck(t, c, a, func(b *Batch) { c.GELU(b, y, x) }, nil, a.f(1), a.f(2), a.f(0), a.f(3), testutil.GradStep32)
 	t.Logf("GELU: error %.3g", err)
 	if !(err <= testutil.GradTol32) {
 		t.Errorf("GELUBackward against GELU: error %g, want %g at most", err, testutil.GradTol32)
@@ -286,7 +285,7 @@ func TestEmbed(t *testing.T) {
 			wantE := tensor.AddInto(nil, cpuTok.Forward(keys, 1), cpuPos.Forward(posKeys, 1))
 			cpuTok.Backward(tensorOf(a.f(3), n, s.d))
 			cpuPos.Backward(tensorOf(a.f(3), n, s.d))
-			a.run(t, c, func(b *metal.Batch) {
+			a.run(t, c, func(b *Batch) {
 				c.Embed(b, e, ids, tok, pos, s.t)
 				c.ScatterAdd(b, dc, de, byID)
 				c.ScatterAdd(b, dp, de, byPos)
@@ -320,17 +319,17 @@ func TestEmbedGradCheck(t *testing.T) {
 	clear(a.f(7))
 	clear(a.f(8))
 	m := a.mats
-	b := c.Device().Begin()
+	b := begin(c, a.mem)
 	c.ScatterAdd(b, m[7], m[3], m[4])
 	c.ScatterAdd(b, m[8], m[3], m[5])
-	end(t, b)
-	embed := func(b *metal.Batch) { c.Embed(b, m[6], m[0], m[1], m[2], wt) }
+	finish(t, b, a.mem)
+	embed := func(b *Batch) { c.Embed(b, m[6], m[0], m[1], m[2], wt) }
 	for _, x := range []struct {
 		name string
 		in   int
 		grad int
 	}{{"C", 1, 7}, {"P", 2, 8}} {
-		err := gradCheck(t, c, embed, nil, a.f(6), a.f(3), a.f(x.in), a.f(x.grad), 1)
+		err := gradCheck(t, c, a, embed, nil, a.f(6), a.f(3), a.f(x.in), a.f(x.grad), 1)
 		t.Logf("%s: error %.3g", x.name, err)
 		if !(err <= testutil.GradTol32) {
 			t.Errorf("ScatterAdd against Embed in %s: error %g, want %g at most", x.name, err, testutil.GradTol32)
@@ -359,7 +358,7 @@ func TestGather(t *testing.T) {
 				a.u(1)[i] = uint32(row)
 				want = append(want, a.f(0)[row*d:(row+1)*d]...)
 			}
-			a.run(t, c, func(b *metal.Batch) { c.Gather(b, a.mats[2], a.mats[0], a.mats[1]) })
+			a.run(t, c, func(b *Batch) { c.Gather(b, a.mats[2], a.mats[0], a.mats[1]) })
 			sameFloats(t, "the rows", a.f(2), want)
 		})
 	}
@@ -450,7 +449,7 @@ func TestSwiGLU(t *testing.T) {
 			var sw nn.SwiGLU
 			wantY := sw.Forward(tensorOf(a.f(0), n, 2*h))
 			wantDX := sw.Backward(tensorOf(a.f(1), n, h))
-			a.run(t, c, func(b *metal.Batch) {
+			a.run(t, c, func(b *Batch) {
 				c.SwiGLU(b, y, x)
 				c.SwiGLUBackward(b, dx, dy, x)
 				c.SwiGLUBackward(b, inPlace, dy, inPlace)
@@ -498,10 +497,10 @@ func TestSwiGLUGradCheck(t *testing.T) {
 	r := tensor.NewRNG(19)
 	a.normal(0, r, 2)
 	a.normal(2, r, 1)
-	b := c.Device().Begin()
+	b := begin(c, a.mem)
 	c.SwiGLUBackward(b, dx, rm, x)
-	end(t, b)
-	err := gradCheck(t, c, func(b *metal.Batch) { c.SwiGLU(b, y, x) }, nil, a.f(1), a.f(2), a.f(0), a.f(3), testutil.GradStep32)
+	finish(t, b, a.mem)
+	err := gradCheck(t, c, a, func(b *Batch) { c.SwiGLU(b, y, x) }, nil, a.f(1), a.f(2), a.f(0), a.f(3), testutil.GradStep32)
 	t.Logf("SwiGLU: error %.3g", err)
 	if !(err <= testutil.GradTol32) {
 		t.Errorf("SwiGLUBackward against SwiGLU: error %g, want %g at most", err, testutil.GradTol32)
@@ -561,7 +560,7 @@ func TestRotary(t *testing.T) {
 			want, wantD := tensorOf(x, n, 3*d), tensorOf(dx, n, 3*d)
 			rot.Forward(want, 2*d, s.t, 0)
 			rot.Backward(wantD, 2*d, s.t, 0)
-			a.run(t, c, func(b *metal.Batch) {
+			a.run(t, c, func(b *Batch) {
 				c.Rotary(b, z, 2*d, s.t, cosm, sinm)
 				c.RotaryBackward(b, dz, 2*d, s.t, cosm, sinm)
 			})
@@ -616,10 +615,10 @@ func TestRotaryGradCheck(t *testing.T) {
 	a.normal(3, r, 1)
 	z := slices.Clone(a.f(2))
 	copy(a.f(4), a.f(3))
-	b := c.Device().Begin()
+	b := begin(c, a.mem)
 	c.RotaryBackward(b, m[4], 2*d, tt, m[0], m[1])
-	end(t, b)
-	err := gradCheck(t, c, func(b *metal.Batch) { c.Rotary(b, m[2], 2*d, tt, m[0], m[1]) }, func() { copy(a.f(2), z) },
+	finish(t, b, a.mem)
+	err := gradCheck(t, c, a, func(b *Batch) { c.Rotary(b, m[2], 2*d, tt, m[0], m[1]) }, func() { copy(a.f(2), z) },
 		a.f(2), a.f(3), z, a.f(4), 1)
 	t.Logf("z: error %.3g", err)
 	if !(err <= testutil.GradTol32) {
@@ -645,10 +644,10 @@ func TestGatherGradCheck(t *testing.T) {
 	a.normal(2, r, 1)
 	SortRows(a.u(3), a.u(0), v)
 	clear(a.f(5))
-	b := c.Device().Begin()
+	b := begin(c, a.mem)
 	c.ScatterAdd(b, m[5], m[2], m[3])
-	end(t, b)
-	err := gradCheck(t, c, func(b *metal.Batch) { c.Gather(b, m[4], m[1], m[0]) }, nil, a.f(4), a.f(2), a.f(1), a.f(5), 1)
+	finish(t, b, a.mem)
+	err := gradCheck(t, c, a, func(b *Batch) { c.Gather(b, m[4], m[1], m[0]) }, nil, a.f(4), a.f(2), a.f(1), a.f(5), 1)
 	t.Logf("C: error %.3g", err)
 	if !(err <= testutil.GradTol32) {
 		t.Errorf("ScatterAdd against Gather in C: error %g, want %g at most", err, testutil.GradTol32)

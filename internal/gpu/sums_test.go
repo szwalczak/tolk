@@ -6,7 +6,6 @@ import (
 	"slices"
 	"testing"
 
-	"tolk/internal/metal"
 	"tolk/internal/tensor"
 )
 
@@ -82,10 +81,9 @@ func isNaN64(x uint64) bool { return math.IsNaN(math.Float64frombits(x)) }
 func isNaN32(x uint64) bool { return math.IsNaN(float64(math.Float32frombits(uint32(x)))) }
 
 // ulongs is a buffer of n ulongs, as pairs of uint32s, and its reader.
-func ulongs(t *testing.T, c *Context, n int) (*metal.Buffer, func(i int) uint64) {
-	buf := c.Device().NewBuffer(8 * n)
-	t.Cleanup(buf.Release)
-	return buf, func(i int) uint64 { u := buf.Uint32s(); return uint64(u[2*i]) | uint64(u[2*i+1])<<32 }
+func ulongs(t *testing.T, c *Context, n int) (*testBuffer, func(i int) uint64) {
+	buf := newTestBuffer(t, c, 2*n)
+	return buf, func(i int) uint64 { return uint64(buf.u[2*i]) | uint64(buf.u[2*i+1])<<32 }
 }
 
 // TestFloat64: sums.metal's float64, carried in integers, gives Go's
@@ -113,34 +111,27 @@ func ulongs(t *testing.T, c *Context, n int) (*metal.Buffer, func(i int) uint64)
 // A NaN must give a NaN, whatever its payload.
 func TestFloat64(t *testing.T) {
 	c := testContext(t)
-	lib, err := c.Device().Compile(sumsSrc + float64Src)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pipe := func(name string) *metal.Pipeline {
-		p, err := lib.Pipeline(name)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(p.Release)
-		return p
-	}
+	lib := compileMSL(t, c, sumsSrc+float64Src)
+	pipe := func(name string) pipeline { return kernelMSL(t, lib, name) }
 	partials, products, roundings, accs := pipe("partials"), pipe("products"), pipe("roundings"), pipe("accs")
-	lib.Release()
 	r := tensor.NewRNG(1)
-	run := func(p *metal.Pipeline, n int, args ...metal.Arg) {
-		b := c.Device().Begin()
+	// run runs p on n numbers from the buffers in into out.
+	run := func(p pipeline, n int, out *testBuffer, in ...*testBuffer) {
+		b := begin(c, in...)
 		g, th := line(n)
-		b.Dispatch(p, g, th, append(args, metal.Bytes(uint32(n)))...)
-		end(t, b)
+		var args []argument
+		for _, m := range append(in, out) {
+			args = append(args, m.whole())
+		}
+		b.dispatch(p, g, th, append(args, constants(uint32(n)))...)
+		finish(t, b, out)
 	}
 
 	t.Run("sums", func(t *testing.T) {
 		const rows, cols = 400, 104
-		x := c.Device().NewBuffer(4 * rows * cols)
-		t.Cleanup(x.Release)
+		x := newTestBuffer(t, c, rows*cols)
 		out, read := ulongs(t, c, rows*cols)
-		xs := x.Uint32s()
+		xs := x.u
 		pow := func(e int) uint32 { return math.Float32bits(float32(math.Ldexp(1, e))) }
 		neg := func(b uint32) uint32 { return b ^ 1<<31 }
 		for j := range cols {
@@ -193,10 +184,9 @@ func TestFloat64(t *testing.T) {
 				xs[i*cols+j] = v
 			}
 		}
-		b := c.Device().Begin()
-		b.Dispatch(partials, [3]int{1, 1, 1}, [3]int{cols, 1, 1}, metal.Buf(x, 0, x.Len()), metal.Buf(out, 0, out.Len()),
-			metal.Bytes([2]uint32{rows, cols}))
-		end(t, b)
+		b := begin(c, x)
+		b.dispatch(partials, [3]int{1, 1, 1}, [3]int{cols, 1, 1}, x.whole(), out.whole(), constants([2]uint32{rows, cols}))
+		finish(t, b, out)
 		fails := 0
 		for j := range cols {
 			s := 0.0
@@ -212,11 +202,9 @@ func TestFloat64(t *testing.T) {
 
 	t.Run("products", func(t *testing.T) {
 		const n = 1 << 20
-		x, y := c.Device().NewBuffer(4*n), c.Device().NewBuffer(4*n)
-		t.Cleanup(x.Release)
-		t.Cleanup(y.Release)
+		x, y := newTestBuffer(t, c, n), newTestBuffer(t, c, n)
 		out, read := ulongs(t, c, n)
-		xs, ys := x.Uint32s(), y.Uint32s()
+		xs, ys := x.u, y.u
 		inf := math.Float32bits(float32(math.Inf(1)))
 		special := [][2]uint32{{0, inf}, {inf, 1 << 31}, {inf, inf | 1<<31}, {1, 1}, {0x7f7fffff, 0x7f7fffff}, {inf + 1, 0}}
 		for i := range n {
@@ -226,7 +214,7 @@ func TestFloat64(t *testing.T) {
 			}
 			xs[i], ys[i] = uint32(r.IntN(1<<31))<<1|uint32(r.IntN(2)), uint32(r.IntN(1<<31))<<1|uint32(r.IntN(2))
 		}
-		run(products, n, metal.Buf(x, 0, x.Len()), metal.Buf(y, 0, y.Len()), metal.Buf(out, 0, out.Len()))
+		run(products, n, out, x, y)
 		fails := 0
 		for i := range n {
 			want := float64(math.Float32frombits(xs[i])) * float64(math.Float32frombits(ys[i]))
@@ -240,9 +228,8 @@ func TestFloat64(t *testing.T) {
 	t.Run("roundings", func(t *testing.T) {
 		const n = 1 << 20
 		in, readIn := ulongs(t, c, n)
-		out := c.Device().NewBuffer(4 * n)
-		t.Cleanup(out.Release)
-		u := in.Uint32s()
+		out := newTestBuffer(t, c, n)
+		u := in.u
 		for i := range n {
 			var x uint64
 			switch i % 4 {
@@ -259,9 +246,9 @@ func TestFloat64(t *testing.T) {
 			}
 			u[2*i], u[2*i+1] = uint32(x), uint32(x>>32)
 		}
-		run(roundings, n, metal.Buf(in, 0, in.Len()), metal.Buf(out, 0, out.Len()))
+		run(roundings, n, out, in)
 		fails := 0
-		for i, got := range out.Uint32s() {
+		for i, got := range out.u {
 			want := math.Float32bits(float32(math.Float64frombits(readIn(i))))
 			if !sameBits(uint64(got), uint64(want), isNaN32) && fails < 10 {
 				fails++
@@ -272,12 +259,10 @@ func TestFloat64(t *testing.T) {
 
 	t.Run("accs", func(t *testing.T) {
 		const n = 1 << 20
-		dst := c.Device().NewBuffer(4 * n)
-		t.Cleanup(dst.Release)
+		dst := newTestBuffer(t, c, n)
 		s, readS := ulongs(t, c, n)
-		out := c.Device().NewBuffer(4 * n)
-		t.Cleanup(out.Release)
-		ds, su := dst.Uint32s(), s.Uint32s()
+		out := newTestBuffer(t, c, n)
+		ds, su := dst.u, s.u
 		for i := range n {
 			lo := r.IntN(250)
 			ds[i] = bits32(r, lo, lo+4)
@@ -288,9 +273,9 @@ func TestFloat64(t *testing.T) {
 			}
 			su[2*i], su[2*i+1] = uint32(x), uint32(x>>32)
 		}
-		run(accs, n, metal.Buf(dst, 0, dst.Len()), metal.Buf(s, 0, s.Len()), metal.Buf(out, 0, out.Len()))
+		run(accs, n, out, dst, s)
 		fails := 0
-		for i, got := range out.Uint32s() {
+		for i, got := range out.u {
 			want := math.Float32bits(math.Float32frombits(ds[i]) + float32(math.Float64frombits(readS(i))))
 			if !sameBits(uint64(got), uint64(want), isNaN32) && fails < 10 {
 				fails++
@@ -310,7 +295,7 @@ func TestFloat64(t *testing.T) {
 				a.u(i)[k] = neg0
 			}
 		}
-		a.run(t, c, func(b *metal.Batch) {
+		a.run(t, c, func(b *Batch) {
 			c.ColSums(b, a.mats[1], a.mats[0])
 			c.ColSums(b, a.mats[3], a.mats[2])
 			c.ColDots(b, a.mats[4], a.mats[0], a.mats[0])
@@ -426,7 +411,7 @@ func TestSumColumns(t *testing.T) {
 				sums = append(sums, sum)
 				want = append(want, colSumsCPU(a.f(s.dst), a.f(s.x), y, x.Rows, x.Cols))
 			}
-			a.run(t, c, func(b *metal.Batch) { c.SumColumns(b, sums...) })
+			a.run(t, c, func(b *Batch) { c.SumColumns(b, sums...) })
 			for k, s := range tt.sums {
 				sameFloats(t, fmt.Sprintf("sum %d", k), a.f(s.dst), want[k])
 			}

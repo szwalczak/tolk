@@ -8,7 +8,6 @@ import (
 	"testing"
 
 	"tolk/internal/gpt"
-	"tolk/internal/metal"
 	"tolk/internal/nn"
 	"tolk/internal/tensor"
 	"tolk/internal/testutil"
@@ -484,17 +483,18 @@ func TestModelChecks(t *testing.T) {
 	for i, gr := range grads(m) {
 		sameFloats(t, fmt.Sprintf("gradient %d after the panics", i), gr, kept[i])
 	}
-	buf := ctx.Device().NewBuffer(4 * 4)
-	defer buf.Release()
-	x := Dense(buf, 0, 1, 4)
-	copy(buf.Floats(), []float32{1, 2, 3, 4})
+	buf := newTestBuffer(t, ctx, 4)
+	x := buf.all()
+	copy(buf.host, []float32{1, 2, 3, 4})
 	testutil.MustPanicWith(t, "a panic while a pass records", "recording", func() {
-		g.run(func(b *metal.Batch) {
+		g.run(func(b *Batch) {
+			buf.up(b)
 			ctx.Add(b, x, x, x)
+			buf.down(b)
 			panic("recording")
 		})
 	})
-	if got := buf.Floats(); !slices.Equal(got, []float32{2, 4, 6, 8}) {
+	if got := buf.host; !slices.Equal(got, []float32{2, 4, 6, 8}) {
 		t.Errorf("the batch of a panic while recording gave %v, want what it recorded, run: [2 4 6 8]", got)
 	}
 	sameFloats(t, "the logits after the panics", g.Forward(ids, c.T).Data, want)

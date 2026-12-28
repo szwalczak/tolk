@@ -5,6 +5,9 @@
 //
 //   - This file: the Context, which holds the device and the package's
 //     kernels, compiled once a process (D5).
+//   - device.go: the seam between the package and a GPU, its Buffers and its
+//     Batches, whose copies are explicit (D8 of tasks/12b-cuda.md); and
+//     metal.go, Metal behind it.
 //   - matmul.go and matmul.metal: one general matrix product, which serves
 //     every product of the model (D10, derivation 7), by a tiled kernel in
 //     8×8 matrices at the tile of step 4's sweep, with step 3's plain one
@@ -45,15 +48,14 @@
 // the bits themselves.
 //
 // It reaches the GPU through internal/metal and knows nothing of
-// Objective-C. Neither gpt nor nn nor tensor imports it.
+// Objective-C, and only metal.go names Metal. Neither gpt nor nn nor tensor
+// imports it.
 package gpu
 
 import (
 	_ "embed"
 	"fmt"
 	"sync"
-
-	"tolk/internal/metal"
 )
 
 // The MSL of the package's kernels, compiled into one library.
@@ -70,26 +72,26 @@ var (
 
 // Context is the GPU and the package's kernels, ready to run. New makes one
 // a process, and like the device it is never released. Its methods record
-// into a metal.Batch, which is used from one goroutine at a time (D9).
+// into a Batch, which is used from one goroutine at a time (D9).
 type Context struct {
-	dev   *metal.Device
-	plain *metal.Pipeline // matmul_plain: one entry of C a thread (step 3)
-	tiled *tiled          // matmul_tiled at the tile of the sweep (step 4)
-	ops                   // the other kernels of a step (step 5)
+	dev   device
+	plain pipeline // matmul_plain: one entry of C a thread (step 3)
+	tiled *tiled   // matmul_tiled at the tile of the sweep (step 4)
+	ops            // the other kernels of a step (step 5)
 }
 
 // ops are the pipelines of step 5's kernels and of step 7 of
 // tasks/11-modern.md's, one each, named as in their MSL.
 type ops struct {
-	add, addBias, gelu, geluBackward, embed, gather            *metal.Pipeline
-	colSums, scatterAdd                                        *metal.Pipeline
-	layerNorm, layerNormBackward, softmax, softmaxBackward, ce *metal.Pipeline
-	rmsNorm, rmsNormBackward, swiglu, swigluBackward, rotary   *metal.Pipeline // step 7 of tasks/11-modern.md
+	add, addBias, gelu, geluBackward, embed, gather            pipeline
+	colSums, scatterAdd                                        pipeline
+	layerNorm, layerNormBackward, softmax, softmaxBackward, ce pipeline
+	rmsNorm, rmsNormBackward, swiglu, swigluBackward, rotary   pipeline // step 7 of tasks/11-modern.md
 }
 
 // pipes are o's pipelines by their kernels' names, as open makes them.
-func (o *ops) pipes() map[string]**metal.Pipeline {
-	return map[string]**metal.Pipeline{
+func (o *ops) pipes() map[string]*pipeline {
+	return map[string]*pipeline{
 		"add": &o.add, "add_bias": &o.addBias, "gelu": &o.gelu, "gelu_backward": &o.geluBackward,
 		"embed": &o.embed, "gather": &o.gather,
 		"col_sums": &o.colSums, "scatter_add": &o.scatterAdd,
@@ -112,36 +114,37 @@ const group = 256
 // at 2048³.
 var theTile = tile{BM: 32, BN: 32, BK: 16, WM: 2, WN: 1}
 
-// New returns the Context of the system's GPU: metal.Default's device, and
-// the package's kernels compiled from their embedded MSL, once a process
-// (D5). Its error is metal.ErrUnsupported where there is no Metal (D3),
-// with which tests skip, or Metal's error at the kernels.
+// New returns the Context of the system's GPU, with the package's kernels
+// compiled from their embedded source, once a process (D5). Its error is
+// ErrNoDevice where this build reaches no GPU (D3), with which tests skip, or
+// the device's error at the kernels.
 func New() (*Context, error) { return newOnce() }
 
-var newOnce = sync.OnceValues(open)
-
-// open makes the Context: the device, the library, and a pipeline of each
-// kernel. A pipeline does not need its library once made, so the library is
-// released.
-func open() (*Context, error) {
-	dev, err := metal.Default()
+var newOnce = sync.OnceValues(func() (*Context, error) {
+	dev, err := openMetal()
 	if err != nil {
 		return nil, err
 	}
-	lib, err := dev.Compile(matmulSrc + opsSrc + sumsSrc + rowsSrc + theTile.instance())
+	return open(dev)
+})
+
+// open makes the Context of dev: the library, and a pipeline of each kernel.
+// A pipeline does not need its library once made, so the library is released.
+func open(dev device) (*Context, error) {
+	lib, t, err := dev.kernels()
 	if err != nil {
 		return nil, err
 	}
 	defer lib.Release()
 	c := &Context{dev: dev}
-	if c.plain, err = lib.Pipeline("matmul_plain"); err != nil {
+	if c.plain, err = lib.pipeline("matmul_plain"); err != nil {
 		return nil, err
 	}
-	if c.tiled, err = newTiled(lib, theTile); err != nil {
+	if c.tiled, err = newTiled(lib, t); err != nil {
 		return nil, err
 	}
 	for name, p := range c.pipes() {
-		if *p, err = lib.Pipeline(name); err != nil {
+		if *p, err = lib.pipeline(name); err != nil {
 			return nil, err
 		}
 		if (*p).MaxThreads() < group || (*p).Width() != 32 {
@@ -152,6 +155,5 @@ func open() (*Context, error) {
 	return c, nil
 }
 
-// Device is the GPU, whose buffers hold the Mats of MatMul and whose batches
-// it records into.
-func (c *Context) Device() *metal.Device { return c.dev }
+// Device is the GPU's name, such as "Apple M3".
+func (c *Context) Device() string { return c.dev.Name() }

@@ -5,8 +5,6 @@ import (
 	"math"
 	"slices"
 	"unsafe"
-
-	"tolk/internal/metal"
 )
 
 // The sums that give the CPU's bits (steps 5 and 7, D6, D12, derivations 8
@@ -33,7 +31,7 @@ const colGroup = 32
 // infinity, or holds a NaN, gives the CPU's infinity or a NaN. dst shares no
 // float32 with x. At rows = 0, dst gains +0, which leaves its bits but for
 // −0, as on the CPU. It is SumColumns of one sum.
-func (c *Context) ColSums(b *metal.Batch, dst, x Mat) { c.SumColumns(b, Sum{Dst: dst, X: x}) }
+func (c *Context) ColSums(b *Batch, dst, x Mat) { c.SumColumns(b, Sum{Dst: dst, X: x}) }
 
 // ColDots records dst += the column sums of x ⊙ y,
 //
@@ -45,7 +43,7 @@ func (c *Context) ColSums(b *metal.Batch, dst, x Mat) { c.SumColumns(b, Sum{Dst:
 // fused multiply-add and a plain one give the same sum, and dst has the
 // CPU's bits whether or not Go fuses them (derivation 10). x and y have one
 // shape, and dst shares no float32 with them. It is SumColumns of one sum.
-func (c *Context) ColDots(b *metal.Batch, dst, x, y Mat) { c.SumColumns(b, Sum{Dst: dst, X: x, Y: y}) }
+func (c *Context) ColDots(b *Batch, dst, x, y Mat) { c.SumColumns(b, Sum{Dst: dst, X: x, Y: y}) }
 
 // Sum is one column sum of SumColumns: Dst (1×cols) gains the column sums of
 // X (rows×cols), as ColSums adds them, or of X ⊙ Y, Y of X's shape, as
@@ -56,7 +54,7 @@ type Sum struct{ Dst, X, Y Mat }
 type sumJob struct{ X, Y, Dst, Rows, Cols, First, Dot uint32 }
 
 // maxSums is the sums of one dispatch of col_sums: as many as the 4 KiB of
-// a kernel's constants hold (metal.Bytes), at the 28 bytes of a sumJob.
+// a kernel's constants hold on Metal (metal.Bytes), at the 28 bytes of a sumJob.
 const maxSums = int(4096 / unsafe.Sizeof(sumJob{}))
 
 // SumColumns records every sum of sums, each as ColSums records it, or as
@@ -76,11 +74,11 @@ const maxSums = int(4096 / unsafe.Sizeof(sumJob{}))
 // It panics, before Metal sees them (D2), as dense and apart say, at an X,
 // a Y or a Dst in another buffer than the first sum's, and at 2³² columns
 // or more in a dispatch, which the kernel counts in 32 bits.
-func (c *Context) SumColumns(b *metal.Batch, sums ...Sum) {
+func (c *Context) SumColumns(b *Batch, sums ...Sum) {
 	var jobs []sumJob
 	var outs, ins []named
-	var xs, ys, dsts *metal.Buffer // the buffers of every X, Y and Dst
-	one := func(what string, m Mat, buf **metal.Buffer) {
+	var xs, ys, dsts *Buffer // the buffers of every X, Y and Dst
+	one := func(what string, m Mat, buf **Buffer) {
 		if *buf == nil {
 			*buf = m.Buf
 		} else if m.Buf != *buf {
@@ -110,7 +108,7 @@ func (c *Context) SumColumns(b *metal.Batch, sums ...Sum) {
 	if ys == nil { // no product: the kernel reads no Y
 		ys = xs
 	}
-	whole := func(buf *metal.Buffer) metal.Arg { return metal.Buf(buf, 0, buf.Len()) }
+	whole := func(buf *Buffer) argument { return rangeOf(buf, 0, buf.Len()) }
 	for part := range slices.Chunk(jobs, maxSums) {
 		var table [maxSums]sumJob
 		first := 0
@@ -122,8 +120,8 @@ func (c *Context) SumColumns(b *metal.Batch, sums ...Sum) {
 		if first > math.MaxUint32 {
 			panic(fmt.Sprintf("gpu: SumColumns: %d columns in a dispatch, past 2³²−1", first))
 		}
-		b.Dispatch(c.colSums, [3]int{ceilDiv(first, colGroup), 1, 1}, [3]int{colGroup, 1, 1},
-			whole(xs), whole(ys), whole(dsts), metal.Bytes(uint32(len(part))), metal.Bytes(table))
+		b.dispatch(c.colSums, [3]int{ceilDiv(first, colGroup), 1, 1}, [3]int{colGroup, 1, 1},
+			whole(xs), whole(ys), whole(dsts), constants(uint32(len(part))), constants(table))
 	}
 }
 
@@ -175,7 +173,7 @@ type scatterParams struct{ N, D uint32 }
 // It panics, beside the checks of dense, apart and indices, unless the keys
 // of order run in order: a key that came back would give two threads the
 // same row of dst.
-func (c *Context) ScatterAdd(b *metal.Batch, dst, src, order Mat) {
+func (c *Context) ScatterAdd(b *Batch, dst, src, order Mat) {
 	n, d := src.Rows, src.Cols
 	dense("src", src, n, d)
 	dense("dst", dst, dst.Rows, d)
@@ -183,8 +181,8 @@ func (c *Context) ScatterAdd(b *metal.Batch, dst, src, order Mat) {
 	if n == 0 {
 		return
 	}
-	indices("order's rows", Dense(order.Buf, order.Off, 1, n), n, n)
-	keys := indices("order's keys", Dense(order.Buf, order.Off+n, 1, n), n, dst.Rows)
+	indices(b, "order's rows", Dense(order.Buf, order.Off, 1, n), n, n)
+	keys := indices(b, "order's keys", Dense(order.Buf, order.Off+n, 1, n), n, dst.Rows)
 	for k := 1; k < n; k++ {
 		if keys[k] < keys[k-1] {
 			panic(fmt.Sprintf("gpu: ScatterAdd: order's key %d at %d comes after %d, want them in order", keys[k], k, keys[k-1]))
@@ -196,5 +194,5 @@ func (c *Context) ScatterAdd(b *metal.Batch, dst, src, order Mat) {
 	apart("dst", dst, "src", src)
 	apart("dst", dst, "order", order)
 	g, t := line(n * d)
-	b.Dispatch(c.scatterAdd, g, t, arg(src), arg(order), arg(dst), metal.Bytes(scatterParams{uint32(n), uint32(d)}))
+	b.dispatch(c.scatterAdd, g, t, arg(src), arg(order), arg(dst), constants(scatterParams{uint32(n), uint32(d)}))
 }

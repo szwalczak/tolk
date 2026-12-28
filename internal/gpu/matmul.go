@@ -5,8 +5,6 @@ import (
 	"fmt"
 	"math"
 	"slices"
-
-	"tolk/internal/metal"
 )
 
 // Mat is N1×N2 matrices of Rows×Cols float32s in a buffer, as MatMul reads
@@ -25,7 +23,7 @@ import (
 // K and V are the same at Off d and 2d. A single matrix has N1 = N2 = 1, as
 // Dense makes it.
 type Mat struct {
-	Buf            *metal.Buffer
+	Buf            *Buffer
 	Off            int // the index of entry (0, 0, 0, 0) in Buf
 	Rows, Cols, LD int // each matrix's shape, and its row stride
 	N1, N2         int // the counts of the two batch indices, 1 or more
@@ -34,7 +32,7 @@ type Mat struct {
 
 // Dense is the rows×cols matrix at index off of b, row after row: one
 // matrix, with LD = cols.
-func Dense(b *metal.Buffer, off, rows, cols int) Mat {
+func Dense(b *Buffer, off, rows, cols int) Mat {
 	return Mat{Buf: b, Off: off, Rows: rows, Cols: cols, LD: cols, N1: 1, N2: 1}
 }
 
@@ -162,7 +160,7 @@ type matmulParams struct {
 //   - at a C that shares its buffer with A or B, and whose span (from its
 //     first entry to its last) meets theirs: a thread could read what another
 //     has written.
-func (c *Context) MatMul(b *metal.Batch, dst, a Mat, ta bool, bm Mat, tb bool, alpha, beta float32) {
+func (c *Context) MatMul(b *Batch, dst, a Mat, ta bool, bm Mat, tb bool, alpha, beta float32) {
 	c.tiled.matmul(b, dst, a, ta, bm, tb, alpha, beta, false)
 }
 
@@ -176,7 +174,7 @@ func (c *Context) MatMul(b *metal.Batch, dst, a Mat, ta bool, bm Mat, tb bool, a
 // same, and a product of two bf16 numbers is exact in float32 (derivation 7
 // there), so they are tensor.MatMul's on bf(A) and bf(B) at α = 1 and β = 0.
 // It checks and panics as MatMul does.
-func (c *Context) MatMulBF16(b *metal.Batch, dst, a Mat, ta bool, bm Mat, tb bool, alpha, beta float32) {
+func (c *Context) MatMulBF16(b *Batch, dst, a Mat, ta bool, bm Mat, tb bool, alpha, beta float32) {
 	c.tiled.matmul(b, dst, a, ta, bm, tb, alpha, beta, true)
 }
 
@@ -185,9 +183,9 @@ func (c *Context) MatMulBF16(b *metal.Batch, dst, a Mat, ta bool, bm Mat, tb boo
 // order, from 0, by fused multiply-adds: the order of tensor.MatMul, whose
 // bits it gives at α = 1 and β = 0 (TestMatMulIsCPU). It stays as the GPU's
 // own reference, at shapes too large for the product in float64 on the CPU.
-func (c *Context) plainMatMul(b *metal.Batch, dst, a Mat, ta bool, bm Mat, tb bool, alpha, beta float32) {
+func (c *Context) plainMatMul(b *Batch, dst, a Mat, ta bool, bm Mat, tb bool, alpha, beta float32) {
 	if g, ok := prepare(dst, a, ta, bm, tb, alpha, beta); ok {
-		b.Dispatch(c.plain, [3]int{ceilDiv(g.n, plainCols), ceilDiv(g.m, plainRows), g.batch},
+		b.dispatch(c.plain, [3]int{ceilDiv(g.n, plainCols), ceilDiv(g.m, plainRows), g.batch},
 			[3]int{plainCols, plainRows, 1}, g.args[:]...)
 	}
 }
@@ -201,7 +199,7 @@ const plainCols, plainRows = 32, 8
 // B, C and the parameters.
 type gemm struct {
 	m, n, batch int
-	args        [4]metal.Arg
+	args        [4]argument
 }
 
 // prepare checks the product of MatMul's arguments by MatMul's rules, and
@@ -231,11 +229,11 @@ func prepare(dst, a Mat, ta bool, bm Mat, tb bool, alpha, beta float32) (g gemm,
 			panic(fmt.Sprintf("gpu: dst shares float32s with %s: dst %v, %s %v", x.name, dst, x.name, x.m))
 		}
 	}
-	arg := func(x Mat, span int) metal.Arg {
+	arg := func(x Mat, span int) argument {
 		if span == 0 { // k = 0: the kernel reads no entry of x, and a Buf has a byte at least
 			x, span = dst, sc
 		}
-		return metal.Buf(x.Buf, 4*x.Off, 4*span)
+		return rangeOf(x.Buf, 4*x.Off, 4*span)
 	}
 	p := matmulParams{
 		M: uint32(m), N: uint32(n), K: uint32(k), N2: uint32(dst.N2),
@@ -247,7 +245,7 @@ func prepare(dst, a Mat, ta bool, bm Mat, tb bool, alpha, beta float32) (g gemm,
 		Alpha: alpha, Beta: beta,
 	}
 	return gemm{m: m, n: n, batch: dst.N1 * dst.N2,
-		args: [4]metal.Arg{arg(a, sa), arg(bm, sb), metal.Buf(dst.Buf, 4*dst.Off, 4*sc), metal.Bytes(p)}}, true
+		args: [4]argument{arg(a, sa), arg(bm, sb), rangeOf(dst.Buf, 4*dst.Off, 4*sc), constants(p)}}, true
 }
 
 // tile is the shape of the tiled kernel (derivation 4): a threadgroup
@@ -278,7 +276,7 @@ func (t tile) threads() int { return 32 * t.WM * t.WN }
 // tasks/11-modern.md).
 type tiled struct {
 	tile
-	pipes [8]*metal.Pipeline // by flag(ta) + 2·flag(tb) + 4·flag(bf16)
+	pipes [8]pipeline // by flag(ta) + 2·flag(tb) + 4·flag(bf16)
 }
 
 // newTiled makes the tiled kernel's pipelines at t from lib, whose source
@@ -286,10 +284,10 @@ type tiled struct {
 // instance of, or Metal's, for one that needs more threadgroup memory than a
 // threadgroup has, or newTiled's own, for one of more threads than a
 // pipeline of it may run. It keeps no pipeline then.
-func newTiled(lib *metal.Library, t tile) (*tiled, error) {
+func newTiled(lib library, t tile) (*tiled, error) {
 	k := &tiled{tile: t}
 	for i := range k.pipes {
-		p, err := lib.Pipeline(t.name(), uint32(i&1), uint32(i>>1&1), uint32(i>>2))
+		p, err := lib.pipeline(t.name(), uint32(i&1), uint32(i>>1&1), uint32(i>>2))
 		if err != nil {
 			k.release()
 			return nil, err
@@ -315,9 +313,9 @@ func (k *tiled) release() {
 
 // matmul is MatMul by k, or MatMulBF16 with bf16: a threadgroup of
 // k.threads() for each tile of C and each of its matrices.
-func (k *tiled) matmul(b *metal.Batch, dst, a Mat, ta bool, bm Mat, tb bool, alpha, beta float32, bf16 bool) {
+func (k *tiled) matmul(b *Batch, dst, a Mat, ta bool, bm Mat, tb bool, alpha, beta float32, bf16 bool) {
 	if g, ok := prepare(dst, a, ta, bm, tb, alpha, beta); ok {
-		b.Dispatch(k.pipes[flag(ta)+2*flag(tb)+4*flag(bf16)], [3]int{ceilDiv(g.n, k.BN), ceilDiv(g.m, k.BM), g.batch},
+		b.dispatch(k.pipes[flag(ta)+2*flag(tb)+4*flag(bf16)], [3]int{ceilDiv(g.n, k.BN), ceilDiv(g.m, k.BM), g.batch},
 			[3]int{k.threads(), 1, 1}, g.args[:]...)
 	}
 }
