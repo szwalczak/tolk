@@ -457,7 +457,7 @@ func TestMapTokensErrors(t *testing.T) {
 	t.Run("a missing file", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "missing.tok")
 		f, err := dataset.MapTokens(path)
-		check(t, path, f, err, "no such file")
+		check(t, path, f, err, testutil.NoSuchFile)
 		if !errors.Is(err, fs.ErrNotExist) {
 			t.Errorf("error = %v, want one of a missing file", err)
 		}
@@ -505,7 +505,7 @@ func TestBuildsEverywhere(t *testing.T) {
 	}
 	for _, target := range []string{"windows/amd64", "linux/amd64", "darwin/arm64"} {
 		goos, goarch, _ := strings.Cut(target, "/")
-		cmd := exec.Command(gocmd, "build", "./...")
+		cmd := exec.Command(gocmd, "build", "-buildvcs=false", "./...") // which needs no git
 		cmd.Dir = "../.."
 		cmd.Env = append(os.Environ(), "GOOS="+goos, "GOARCH="+goarch, "CGO_ENABLED=0")
 		if out, err := cmd.CombinedOutput(); err != nil {

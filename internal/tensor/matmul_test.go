@@ -232,10 +232,11 @@ func TestMatMulKernels(t *testing.T) {
 // TestMatMulKernelsBitForBit checks the prediction of derivation 6. Every
 // kernel adds the terms of each cᵢⱼ in the order p = 0, 1, …, k−1, starting
 // from 0, and the compiler treats each x*y + z the same way (on arm64 it
-// fuses it into one FMADDS), so every kernel gives naive's result bit for
-// bit. Correctness rests on TestMatMulKernels: a kernel that fails only here
-// sums in another order or rounds differently. Each kernel runs with B's rows
-// apart by each of rowGaps, and must give naive's result with B contiguous:
+// fuses it into one FMADDS, on amd64 at GOAMD64=v1 it never fuses, and at v3
+// this test fails: the package comment), so every kernel gives naive's result
+// bit for bit. Correctness rests on TestMatMulKernels: a kernel that fails only
+// here sums in another order or rounds differently. Each kernel runs with B's
+// rows apart by each of rowGaps, and must give naive's result with B contiguous:
 // a gap moves where the numbers are, not what is added. Naive runs too, which
 // at no gap is the reference itself.
 func TestMatMulKernelsBitForBit(t *testing.T) {

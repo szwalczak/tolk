@@ -231,7 +231,7 @@ func TestRunErrors(t *testing.T) {
 		{"0.0.0.0:0", "not a loopback address"},
 		{":0", "not a loopback address"},
 		{"127.0.0.1", "missing port"},
-		{taken.Addr().String(), "address already in use"},
+		{taken.Addr().String(), "listen tcp " + taken.Addr().String() + ": bind: "}, // then the system's own words
 	} {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		err := run(ctx, io.Discard, config{addr: c.addr, data: t.TempDir(), open: true}, func(url string) error {

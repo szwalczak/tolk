@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -460,8 +461,7 @@ func TestSaveErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 	wait(t, under, Done)
-	if err := under.Save("x"); err == nil || errors.Is(err, ErrState) || !strings.Contains(err.Error(), "studio: save: mkdir ") ||
-		!strings.Contains(err.Error(), "not a directory") {
+	if err := under.Save("x"); err == nil || errors.Is(err, ErrState) || !strings.Contains(err.Error(), "studio: save: mkdir "+file+": ") {
 		t.Errorf("Save under a file = %v, want the error of making its directory", err)
 	}
 }
@@ -488,7 +488,7 @@ func TestLoadErrors(t *testing.T) {
 	}{
 		{s, "../good", `a checkpoint named "../good"`},
 		{s, "", `a checkpoint named ""`},
-		{s, "none", "no such file"},
+		{s, "none", testutil.NoSuchFile},
 		{s, "bad", `not a checkpoint: it does not start with "LLMCKPT1\n"`},
 		{elsewhere, "good", "go run ./cmd/fetch"},
 	} {
@@ -513,8 +513,9 @@ func TestLoadErrors(t *testing.T) {
 // TestCheckpoints: the names of the regular files name.ckpt of the directory
 // whose name checkName takes, sorted as names, not as files ("a" before "a-b");
 // none in a directory that does not exist; and the error of one that is a
-// file. A file being written (.part), a hidden one, one whose name is not a
-// checkpoint's, a directory and a link are not checkpoints.
+// file, but on Windows, where it reads as one that does not exist. A file being
+// written (.part), a hidden one, one whose name is not a checkpoint's, a
+// directory and a link are not checkpoints.
 func TestCheckpoints(t *testing.T) {
 	dir := t.TempDir()
 	for _, name := range []string{"b.ckpt", "a.ckpt", "a-b.ckpt", "x.ckpt.part", ".hidden.ckpt", "-x.ckpt", "notes.txt", "ckpt"} {
@@ -525,10 +526,12 @@ func TestCheckpoints(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(dir, "d.ckpt"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(filepath.Join(dir, "a.ckpt"), filepath.Join(dir, "link.ckpt")); err != nil {
+	// Windows lets a user make a link only by a right that few have, so there the
+	// list may have no link to leave out.
+	if err := os.Symlink(filepath.Join(dir, "a.ckpt"), filepath.Join(dir, "link.ckpt")); err != nil && runtime.GOOS != "windows" {
 		t.Fatal(err)
 	}
-	for _, c := range []struct {
+	tests := []struct {
 		dir  string
 		want []string
 		err  string
@@ -536,7 +539,11 @@ func TestCheckpoints(t *testing.T) {
 		{dir, []string{"a", "a-b", "b"}, ""},
 		{filepath.Join(dir, "none"), []string{}, ""},
 		{filepath.Join(dir, "notes.txt"), nil, "not a directory"},
-	} {
+	}
+	if runtime.GOOS == "windows" {
+		tests[2].want, tests[2].err = []string{}, ""
+	}
+	for _, c := range tests {
 		s := NewSession(t.TempDir(), c.dir)
 		s.Close() // a list of files works once the session is closed
 		names, err := s.Checkpoints()

@@ -304,6 +304,9 @@ func mapTokens(path string) (*dataset.TokenFile, error) {
 	if err != nil {
 		return nil, err
 	}
+	// On Windows a FileInfo reads which file it is of when SameFile first asks,
+	// by the path, which may name another file by then. So it is asked now.
+	os.SameFile(info, info)
 	mapped.Lock()
 	defer mapped.Unlock()
 	if m, ok := mapped.files[path]; ok && unchanged(m.info, info) {

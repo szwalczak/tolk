@@ -1135,10 +1135,10 @@ modules, streams, a kernel's launch), CUDA C compiled at run time by NVRTC witho
 warps and shared memory beside Metal's SIMD groups and threadgroup memory.
 
 - **Windows first, on the CPU.** The whole module builds and its tests pass on windows/amd64.
-  `GOOS=windows go vet ./...` passes since phase 12's review: `testutil.MaxRSS` has no Windows
-  version, so the tests that read it build on darwin and linux alone, and a Windows version of
-  it, from `GetProcessMemoryInfo`'s peak, is this phase's. The CPU's product runs the generic Go
-  kernel there, at about a tenth of what a core can do, and unfused: Go fuses a multiply-add on
+  `GOOS=windows go vet ./...` passes since phase 12's review, and the tests that read what the
+  process has used, such as `testutil.MaxRSS`, build there since this phase's step 2, from
+  `GetProcessMemoryInfo`'s peak and its kin. The CPU's product runs the generic Go kernel there,
+  at 1 to 2% of what a core can do (measured in step 2), and unfused: Go fuses a multiply-add on
   arm64 and not on amd64, so the CPU's bits differ by architecture. A kernel in AVX2 and FMA,
   beside phase 8's NEON, gives back both the speed and arm64's bits of the product (the user's
   decision, 2026-12-03).

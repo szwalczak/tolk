@@ -3,6 +3,7 @@ package mlp
 import (
 	"fmt"
 	"math"
+	"runtime"
 	"slices"
 	"testing"
 	"time"
@@ -753,8 +754,10 @@ func addSince(d *time.Duration, start time.Time) { *d += time.Since(start) }
 // TestTimedLayers: a model whose norms and activations are timed computes
 // what it computed without them, the loss and every gradient to the bit
 // (γ and β among them), and times every call: after a LossGrad each of the
-// four times is above 0. And addSince adds: a second since a second ago, added
-// to a second, is at least two.
+// four times is above 0, or after some hundreds on Windows, where Go's clock
+// moves about once a millisecond, longer than all of these calls take. And
+// addSince adds: a second since a second ago, added to a second, is at least
+// two.
 func TestTimedLayers(t *testing.T) {
 	m, ids, pos := newSmall(1, withNorm(smallDeep("tanh", 3), "layer"))
 	timed := clone(m)
@@ -771,7 +774,11 @@ func TestTimedLayers(t *testing.T) {
 			t.Errorf("%s: the timed model's gradient differs from the model's", paramNames(m.Config)[i])
 		}
 	}
-	if parts.normFwd <= 0 || parts.normBwd <= 0 || parts.actFwd <= 0 || parts.actBwd <= 0 {
+	zero := func() bool { return min(parts.normFwd, parts.normBwd, parts.actFwd, parts.actBwd) <= 0 }
+	for i := 0; i < 10_000 && zero() && runtime.GOOS == "windows"; i++ {
+		timed.LossGrad(ids, pos)
+	}
+	if zero() {
 		t.Errorf("the times %+v, want each above 0", parts)
 	}
 	d := time.Second
@@ -851,7 +858,7 @@ func TestDeepStepTime(t *testing.T) {
 		t.Logf("  %-21s %7.1f µs  %5.1f%% of a step", name, 1e6*x, 100*x/total)
 	}
 	t.Logf("  the parts sum to %.3f ms, %.0f%% of a step (the rest draws the batch)", 1e3*sum, 100*sum/total)
-	if !(total > 0.1e-3 && total < 10e-3) {
-		t.Errorf("a step takes %.3f ms, want 0.1 to 10", 1e3*total)
+	if !(total > 0.1e-3 && total < 100e-3) { // 47 ms by the generic kernel on two cores of a Xeon (step 2 of tasks/12b-cuda.md)
+		t.Errorf("a step takes %.3f ms, want 0.1 to 100", 1e3*total)
 	}
 }

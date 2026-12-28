@@ -1,0 +1,4 @@
+# LF in every working tree, on Windows too, where Git would write CRLF and so
+# change the bytes of the embedded files: the shaders, the studio's page, the
+# tests' data (D3 of tasks/12b-cuda.md).
+* text=auto eol=lf

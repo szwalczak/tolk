@@ -701,15 +701,17 @@ func TestInspect(t *testing.T) {
 					bias = ps[1]
 				}
 				for j, g := range bias.Grad.Data {
-					var sum float64
+					var sum, size float64 // of the terms, which may cancel in the sum
 					for r := range b {
-						sum += float64(dz.Data[r*h+j])
+						x := float64(dz.Data[r*h+j])
+						sum, size = sum+x, size+math.Abs(x)
 					}
 					want := float64(g)
 					if stream {
-						want -= float64(m.Hidden[l+1].B.Grad.Data[j])
+						next := float64(m.Hidden[l+1].B.Grad.Data[j])
+						want, size = want-next, size+math.Abs(next)
 					}
-					if !(math.Abs(sum-want) <= 1e-6*math.Abs(sum)) {
+					if !(math.Abs(sum-want) <= 1e-6*size) {
 						t.Errorf("%s, layer %d: Σ_r Grad_r%d·φ′(In_r%d) = %v, want %v from the gradients of the biases", name, l+1, j, j, sum, want)
 					}
 				}

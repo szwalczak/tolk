@@ -305,7 +305,7 @@ func TestRunGPT2Errors(t *testing.T) {
 		args      []string
 		want      string
 	}{
-		{"no files", t.TempDir(), nil, "gpt2-config.json: no such file or directory (run go run ./cmd/fetch gpt2-config gpt2-vocab gpt2-merges gpt2)"},
+		{"no files", t.TempDir(), nil, "gpt2-config.json: " + testutil.NoSuchFile + " (run go run ./cmd/fetch gpt2-config gpt2-vocab gpt2-merges gpt2)"},
 		{"a file refused", refused.Write(t), nil, "gpt2: ReadConfig: n_ctx = 8, want 16"},
 		{"no corpus", alone, []string{"-corpus", "tinystories"}, "(run go run ./cmd/tokenize -corpus tinystories -gpt2 -out data/tokens)"},
 		{"another tokenizer", other, []string{"-corpus", "shakespeare"},

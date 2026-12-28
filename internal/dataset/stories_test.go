@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -99,7 +100,9 @@ func TestStoriesErrors(t *testing.T) {
 	if err := os.WriteFile(notDir, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := dataset.Stories(notDir, "polishstories"); err == nil || errors.Is(err, fs.ErrNotExist) || strings.Contains(err.Error(), "cmd/fetch") {
+	_, err := dataset.Stories(notDir, "polishstories")
+	missing := errors.Is(err, fs.ErrNotExist) || err != nil && strings.Contains(err.Error(), "cmd/fetch")
+	if err == nil || missing && runtime.GOOS != "windows" { // which says of a file under a file that it does not exist
 		t.Errorf("a data directory that is a file: err %v; want one that is not fs.ErrNotExist, with no command to fetch", err)
 	}
 	if got := dataset.StoryCorpora(); !slices.Equal(got, []string{"polishstories", "tinystories"}) {

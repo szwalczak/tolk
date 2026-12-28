@@ -1,42 +1,12 @@
-//go:build darwin || linux
-
 package tensor
 
 import (
 	"fmt"
-	"os"
 	"runtime/debug"
 	"slices"
-	"syscall"
 	"testing"
 	"unsafe"
 )
-
-// guarded returns room for at least n float32 in memory of its own, mapped
-// with mmap(2) in whole pages, that lies between two pages which cannot be read
-// or written. Reading or writing a float32 past either end of it is then a
-// fault, where on the heap it would read or overwrite a neighbor in silence.
-// The memory is unmapped when t ends.
-func guarded(t *testing.T, n int) []float32 {
-	t.Helper()
-	page := os.Getpagesize()
-	size := (4*n + page - 1) / page * page // whole pages
-	mem, err := syscall.Mmap(-1, 0, page+size+page, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_ANON|syscall.MAP_PRIVATE)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := syscall.Munmap(mem); err != nil {
-			t.Error(err)
-		}
-	})
-	for _, g := range [][]byte{mem[:page], mem[page+size:]} {
-		if err := syscall.Mprotect(g, syscall.PROT_NONE); err != nil {
-			t.Fatal(err)
-		}
-	}
-	return unsafe.Slice((*float32)(unsafe.Pointer(&mem[page])), size/4)
-}
 
 // against copies x into mem, memory from guarded, against its end if atEnd
 // and against its start if not, and returns the copy.
@@ -48,6 +18,56 @@ func against(mem, x []float32, atEnd bool) []float32 {
 	y := mem[start : start+len(x) : start+len(x)]
 	copy(y, x)
 	return y
+}
+
+// TestGuarded: every float32 of guarded's memory can be read and written, and
+// one past either end faults, so that TestMatMulKernelsInBounds sees a kernel
+// that goes there; and against puts its copy at the very end or start.
+func TestGuarded(t *testing.T) {
+	mem := guarded(t, 5000) // more than a page of 16 kB
+	if len(mem) < 5000 {
+		t.Fatalf("room for %d float32, want at least 5000", len(mem))
+	}
+	for i := range mem {
+		mem[i]++
+	}
+	for _, i := range []int{-1, 0, len(mem) - 1, len(mem)} {
+		p := (*float32)(unsafe.Add(unsafe.Pointer(&mem[0]), 4*i))
+		outside := i < 0 || i >= len(mem)
+		var x float32
+		if faults(func() { x = *p }) != outside {
+			t.Errorf("reading float32 %d of %d gave %v; want a fault: %t", i, len(mem), x, outside)
+		}
+		if faults(func() { *p = 1 }) != outside {
+			t.Errorf("writing float32 %d of %d; want a fault: %t", i, len(mem), outside)
+		}
+	}
+	x := []float32{2, 3, 4}
+	for _, atEnd := range []bool{true, false} {
+		y, edge := against(mem, x, atEnd), mem[:3]
+		if atEnd {
+			edge = mem[len(mem)-3:]
+		}
+		if !slices.Equal(y, x) || &y[0] != &edge[0] {
+			t.Errorf("against, at the end %t: %v, want %v from the edge on", atEnd, y, x)
+		}
+	}
+}
+
+// faults runs f under debug.SetPanicOnFault and reports whether it touched
+// memory that it may not. Any other panic goes on.
+func faults(f func()) (faulted bool) {
+	defer debug.SetPanicOnFault(debug.SetPanicOnFault(true))
+	defer func() {
+		if r := recover(); r != nil {
+			if _, ok := r.(interface{ Addr() uintptr }); !ok {
+				panic(r)
+			}
+			faulted = true
+		}
+	}()
+	f()
+	return false
 }
 
 // TestMatMulKernelsInBounds runs the kernels of the architecture, matmulNEON

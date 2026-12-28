@@ -118,7 +118,7 @@ func TestLoadTokenizer(t *testing.T) {
 		files := testutil.OpenFiles()
 		tok, err := LoadTokenizer(dir)
 		if tok != nil || !errors.Is(err, fs.ErrNotExist) ||
-			!strings.HasSuffix(fmt.Sprint(err), gpt2test.Path(dir, name)+": no such file or directory"+command) {
+			!strings.HasSuffix(fmt.Sprint(err), gpt2test.Path(dir, name)+": "+testutil.NoSuchFile+command) {
 			t.Errorf("LoadTokenizer without %s = %v, %v; want nil and the error of opening it, with the command", name, tok, err)
 		}
 		if n := testutil.OpenFiles(); n != files {
@@ -416,7 +416,7 @@ func TestLoadErrors(t *testing.T) {
 		files := testutil.OpenFiles()
 		got, tok, err := Load(dir)
 		if got != nil || tok != nil || !errors.Is(err, fs.ErrNotExist) ||
-			!strings.HasSuffix(fmt.Sprint(err), gpt2test.Path(dir, name)+": no such file or directory"+command) {
+			!strings.HasSuffix(fmt.Sprint(err), gpt2test.Path(dir, name)+": "+testutil.NoSuchFile+command) {
 			t.Errorf("Load without %s = %v, %v, %v; want nil, nil and the error of opening it, with the command", name, got, tok, err)
 		}
 		if n := testutil.OpenFiles(); n != files {
@@ -424,11 +424,9 @@ func TestLoadErrors(t *testing.T) {
 		}
 	}
 	dir := gpt2test.Of(m).Write(t)
-	if err := os.Chmod(gpt2test.Path(dir, "gpt2-merges"), 0); err != nil {
-		t.Fatal(err)
-	}
+	unreadable := testutil.Unreadable(t, gpt2test.Path(dir, "gpt2-merges"))
 	files := testutil.OpenFiles()
-	if got, tok, err := Load(dir); got != nil || tok != nil || !errors.Is(err, fs.ErrPermission) || strings.Contains(fmt.Sprint(err), "cmd/fetch") {
+	if got, tok, err := Load(dir); unreadable && (got != nil || tok != nil || !errors.Is(err, fs.ErrPermission) || strings.Contains(fmt.Sprint(err), "cmd/fetch")) {
 		t.Errorf("Load of an unreadable merges.txt = %v, %v, %v; want nil, nil and the error of opening it alone", got, tok, err)
 	}
 	if n := testutil.OpenFiles(); n != files {

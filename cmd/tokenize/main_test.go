@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -284,7 +285,8 @@ func TestRunFiles(t *testing.T) {
 // TestRunReplacesFiles: a second run into the same directory replaces each file
 // by a rename (D5 of tasks/08-tinystories.md), so a file opened before it, as a
 // process that maps the tokens holds it, still reads the first run's bytes,
-// while the name gives the second run's. No .part file stays.
+// while the name gives the second run's. No .part file stays. On Windows a file
+// that is open cannot be replaced (cli.ReplaceFile), so none is held there.
 func TestRunReplacesFiles(t *testing.T) {
 	out := t.TempDir()
 	cfg := lineConfig(testutil.CorpusDir(t, lineText))
@@ -298,22 +300,28 @@ func TestRunReplacesFiles(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		first[path] = data
+		if runtime.GOOS == "windows" {
+			continue
+		}
 		f, err := os.Open(path)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer f.Close()
-		first[path], opened[path] = data, f
+		opened[path] = f
 	}
 
 	cfg = lineConfig(testutil.CorpusDir(t, strings.Repeat("abab cdcd\n", 1100)))
 	cfg.out = out
 	output(t, cfg)
-	for _, path := range paths {
-		old, err := io.ReadAll(opened[path])
+	for path, f := range opened {
+		old, err := io.ReadAll(f)
 		if err != nil || !bytes.Equal(old, first[path]) {
 			t.Errorf("%s, opened before the second run, reads %d bytes (%v), want the first run's %d", path, len(old), err, len(first[path]))
 		}
+	}
+	for _, path := range paths {
 		now, err := os.ReadFile(path)
 		if err != nil || bytes.Equal(now, first[path]) {
 			t.Errorf("%s holds the first run's bytes (%v), want the second run's", path, err)

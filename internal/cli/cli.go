@@ -60,6 +60,8 @@ func WriteFile(path string, write func(io.Writer) error) error {
 //     not called
 //   - an error of write, of closing or of renaming is returned, the .part file
 //     is removed, and path stays as it was, or missing if it was
+//   - Windows does not rename over a file that someone has open, so there that
+//     is such an error of renaming
 func ReplaceFile(path string, write func(io.Writer) error) error {
 	part := path + ".part"
 	err := WriteFile(part, write)

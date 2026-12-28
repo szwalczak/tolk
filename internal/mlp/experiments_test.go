@@ -245,7 +245,8 @@ func TestDeepGradCheckStep(t *testing.T) {
 // 7·10⁻⁴. So the checks with BatchNorm use GradStepBatch = 5·10⁻⁴ with
 // GradTolDeep at every depth, and the experiment asks: from 2·10⁻³ to 10⁻³
 // the error falls 2.5 to 6 times (h²: 4); from 3·10⁻⁴ to 10⁻⁴ it grows at
-// least twice (1/h: 3, less where the truncation still counts at 3·10⁻⁴);
+// least one and a half times (1/h: 3, less where the truncation still counts at
+// 3·10⁻⁴: twice on arm64, 1.9 times on amd64, whose products round twice);
 // at L = 1 phase 4's pair fails; at L ≤ 4, every model is four times below
 // the tolerance at GradStepBatch, not ten, and some model is above a third of
 // it at GradStepDeep.
@@ -267,8 +268,8 @@ func TestBatchNormGradCheckStep(t *testing.T) {
 			if ratio := realized[at(2e-3)] / realized[at(1e-3)]; !(ratio >= 2.5 && ratio <= 6) {
 				t.Errorf("%s: from h = 2·10⁻³ to 10⁻³ the error falls %.1f times, want about 4 (h²)", name, ratio)
 			}
-			if ratio := realized[at(1e-4)] / realized[at(3e-4)]; !(ratio >= 2) {
-				t.Errorf("%s: from h = 3·10⁻⁴ to 10⁻⁴ the error grows %.1f times, want at least 2 (1/h)", name, ratio)
+			if ratio := realized[at(1e-4)] / realized[at(3e-4)]; !(ratio >= 1.5) {
+				t.Errorf("%s: from h = 3·10⁻⁴ to 10⁻⁴ the error grows %.1f times, want at least 1.5 (1/h)", name, ratio)
 			}
 			if e := realized[at(testutil.GradStep32)]; layers == 1 && !(e > testutil.GradTol32) {
 				t.Errorf("%s: error %v at phase 4's h = %v, want above its tolerance %v", name, e, testutil.GradStep32, testutil.GradTol32)

@@ -212,10 +212,8 @@ func TestLoadOASST(t *testing.T) {
 		t.Errorf("LoadOASST of an empty directory: %v; want fs.ErrNotExist and the command that fetches it", err)
 	}
 	locked := testutil.OASSTDir(t, file)
-	if err := os.Chmod(filepath.Join(locked, src.File), 0); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = LoadOASST(locked); !errors.Is(err, fs.ErrPermission) || strings.Contains(err.Error(), "cmd/fetch") {
+	unreadable := testutil.Unreadable(t, filepath.Join(locked, src.File))
+	if _, err = LoadOASST(locked); unreadable && (!errors.Is(err, fs.ErrPermission) || strings.Contains(err.Error(), "cmd/fetch")) {
 		t.Errorf("LoadOASST of a file it may not read: %v; want fs.ErrPermission, and no command to fetch it", err)
 	}
 

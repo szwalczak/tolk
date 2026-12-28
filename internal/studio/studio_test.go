@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -1235,7 +1236,12 @@ func TestBuildErrors(t *testing.T) {
 // from the time so far while Training; and the run's time, frozen, once
 // Done. The model is number 1 from its Build to the end of its run, and the
 // one built after it number 2. Every status is consistent.
+//
+// The share of the time spent evaluating lies between 0 and 1, and may be 1 on
+// Windows: Go's clock moves there about once a millisecond, and a step of this
+// model takes less.
 func TestStatus(t *testing.T) {
+	share := func(x float64) bool { return x > 0 && (x < 1 || x == 1 && runtime.GOOS == "windows") }
 	dir := testutil.CorpusDir(t, abText)
 	s := newSession(t, dir)
 	if st := s.Status(); st.State != Empty || st.Built != 0 || st.Recipe != nil || st.Params != 0 || !math.IsNaN(st.Left) || st.Err != "" {
@@ -1262,17 +1268,40 @@ func TestStatus(t *testing.T) {
 	release := hold(t, s)
 	st = s.Status()
 	if st.Built != 1 || st.Step < 1 || st.Last == nil || st.Last.Step != 0 || !(st.Elapsed > 0) || st.PerSec != float64(st.Step)/st.Elapsed ||
-		st.Left != float64(r.Steps-st.Step)/st.PerSec || !(st.Evaluating > 0 && st.Evaluating < 1) {
+		st.Left != float64(r.Steps-st.Step)/st.PerSec || !share(st.Evaluating) {
 		t.Errorf("training: %+v", st)
 	}
 	if err := consistent(st); err != nil {
 		t.Error(err)
 	}
+	// begun returns the status of the same run if it had begun at start, and the
+	// seconds it has spent evaluating.
+	begun := func(start time.Time) (Status, float64) {
+		s.mu.Lock()
+		was := s.m.start
+		s.m.start = start
+		s.mu.Unlock()
+		st := s.Status()
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.m.start = was
+		return st, s.m.evaluating.Seconds()
+	}
+	// An hour ago: less than a step a second.
+	if st, evaluating := begun(time.Now().Add(-time.Hour)); !(st.Elapsed >= 3600) || st.PerSec != float64(st.Step)/st.Elapsed || !(st.PerSec < 1) ||
+		st.Left != float64(r.Steps-st.Step)/st.PerSec || st.Evaluating != evaluating/st.Elapsed {
+		t.Errorf("training for an hour, %v s of it evaluating: %+v", evaluating, st)
+	}
+	// In an hour, as before the clock's first tick: steps are done, and no time
+	// has passed.
+	if st, _ := begun(time.Now().Add(time.Hour)); st.Step < 1 || st.Elapsed != 0 || st.PerSec != 0 || !math.IsNaN(st.Left) || st.Evaluating != 0 {
+		t.Errorf("training, before the clock's first tick: %+v", st)
+	}
 	s.Stop()
 	release()
 	st = wait(t, s, Done)
 	time.Sleep(time.Millisecond)
-	if again := s.Status(); again.Elapsed != st.Elapsed || !(st.Elapsed > 0) || !math.IsNaN(st.Left) || !(st.Evaluating > 0 && st.Evaluating < 1) {
+	if again := s.Status(); again.Elapsed != st.Elapsed || !(st.Elapsed > 0) || !math.IsNaN(st.Left) || !share(st.Evaluating) {
 		t.Errorf("done: %+v, then %+v; want the run's time, frozen", st, again)
 	}
 	if err := consistent(st); err != nil {

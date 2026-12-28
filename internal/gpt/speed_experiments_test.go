@@ -1,5 +1,3 @@
-//go:build darwin || linux
-
 package gpt
 
 import (
@@ -11,7 +9,6 @@ import (
 	"runtime/pprof"
 	"slices"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -23,8 +20,8 @@ import (
 
 // The experiment of step 1 of tasks/08-tinystories.md (D1, derivation 1): where
 // the time of a training step goes, on one core and on more. It reads the
-// process's CPU time with getrusage(2), which Windows does not have, hence the
-// build tag. Other tests take cores from it, so its numbers are run alone:
+// process's CPU time (testutil.CPUTime). Other tests take cores from it, so its
+// numbers are run alone:
 //
 //	go test -v -run TestStepCost ./internal/gpt
 
@@ -34,7 +31,8 @@ const matmulScaling = 3.7
 
 // waits are the runtime's functions in which a thread parks until there is
 // work, wakes a parked one, or sleeps while it spins for work (derivation 1):
-// pthread's on darwin, futex on linux.
+// pthread's on darwin, futex on linux. Windows's profiler skips a thread that is
+// parked, so there the waits take few samples.
 var waits = []string{
 	"runtime.pthread_cond_wait", "runtime.pthread_cond_timedwait_relative_np", "runtime.pthread_cond_signal",
 	"runtime.usleep", "runtime.futex", "runtime.osyield",
@@ -50,21 +48,10 @@ type stepCost struct {
 	prof               testutil.Profile
 }
 
-// cpuTime returns the CPU time that every thread of the process has used so
-// far, in user and in system mode: getrusage(2) of RUSAGE_SELF.
-func cpuTime(t *testing.T) (user, sys time.Duration) {
-	t.Helper()
-	var ru syscall.Rusage
-	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &ru); err != nil {
-		t.Fatal(err)
-	}
-	return time.Duration(ru.Utime.Nano()), time.Duration(ru.Stime.Nano())
-}
-
 // measure takes one step, whose first allocations are not a step's, and then
-// at least two more, until d has passed. The profiler, getrusage and the heap's
-// counters see the same steps. It skips t if the profiler is taken, as go test
-// -cpuprofile takes it.
+// at least two more, until d has passed. The profiler, the CPU time and the
+// heap's counters see the same steps. It skips t if the profiler is taken, as go
+// test -cpuprofile takes it.
 func measure(t *testing.T, step func(), d time.Duration) stepCost {
 	t.Helper()
 	step()
@@ -75,7 +62,7 @@ func measure(t *testing.T, step func(), d time.Duration) stepCost {
 	}
 	var m0, m1 runtime.MemStats
 	runtime.ReadMemStats(&m0)
-	u0, s0 := cpuTime(t)
+	u0, s0 := testutil.CPUTime(t)
 	start := time.Now()
 	var c stepCost
 	for c.steps < 2 || time.Since(start) < d {
@@ -83,7 +70,7 @@ func measure(t *testing.T, step func(), d time.Duration) stepCost {
 		c.steps++
 	}
 	wall := time.Since(start)
-	u1, s1 := cpuTime(t)
+	u1, s1 := testutil.CPUTime(t)
 	runtime.ReadMemStats(&m1)
 	pprof.StopCPUProfile()
 	prof, err := testutil.ReadProfile(&b)
@@ -164,7 +151,7 @@ func TestStepCost(t *testing.T) {
 			t.Logf("%s (V=%d T=%d d=%d h=%d L=%d, B=%d), GOMAXPROCS %d, %d steps:", s.name, c.V, c.T, c.D, c.Heads, c.L, s.b, p, m.steps)
 			t.Logf("  %.0f ms/step, %.0f tokens/s; per step %.1f MB, %.0f allocations, %.2f collections",
 				m.wall.Seconds()*1000, float64(s.b*c.T)/m.wall.Seconds(), m.bytes/1e6, m.allocs, m.gcs)
-			t.Logf("  samples %.3f s, getrusage %.3f s (user %.3f, system %.3f): samples/CPU %.3f, system %.1f%%, CPU/wall %.0f%%, waits %.1f%% of the samples",
+			t.Logf("  samples %.3f s, CPU time %.3f s (user %.3f, system %.3f): samples/CPU %.3f, system %.1f%%, CPU/wall %.0f%%, waits %.1f%% of the samples",
 				samples.Seconds(), m.cpu().Seconds(), m.user.Seconds(), m.sys.Seconds(), float64(samples)/float64(m.cpu()),
 				100*float64(m.sys)/float64(m.cpu()), 100*float64(m.cpu())/float64(m.wall), 100*m.share(waits...))
 			t.Logf("  top: %s", m.top(8))

@@ -2,14 +2,16 @@
 // the gates for experiments and long experiments, the loader of the real
 // corpora and a data directory with a small one, a file that cmd/fetch
 // downloads, data gzipped and a data directory with OASST1's ready trees, a
-// writer that fails, the count of the files the process has open,
-// a row of an experiment's table and the writer of its chart, one-hot matrices,
-// comparisons of numbers, a mean over the standard normal by quadrature, the
-// gradient check of float32 parameters (gradcheck.go), a reader of CPU
-// profiles, of all their samples or of those of one label (pprof.go), the
-// check that an op gives the same bits at any number of workers (parallel.go),
-// and the noise floor of a model, from its weights nudged by one ulp
-// (floor.go, derivation 6 of tasks/10b-gpu.md). Only tests import it.
+// writer that fails, a row of an experiment's table and the writer of its
+// chart, one-hot matrices, comparisons of numbers, a mean over the standard
+// normal by quadrature, the gradient check of float32 parameters
+// (gradcheck.go), a reader of CPU profiles, of all their samples or of those of
+// one label (pprof.go), the check that an op gives the same bits at any number
+// of workers (parallel.go), the noise floor of a model, from its weights nudged
+// by one ulp (floor.go, derivation 6 of tasks/10b-gpu.md), what the process has
+// used, its peak memory, its CPU time and the files it has open (process.go and
+// process_windows.go), and an exact fused multiply-add of float32s, with the
+// matrix product by it (fma.go). Only tests import it.
 //
 // The plans are in tasks/03-bigram.md, in tasks/04-mlp.md for the
 // gradient check and OneHot, which moved here from the tests of bigram, and
@@ -29,7 +31,8 @@
 // step for a GPT with SwiGLU, and FloorFactor, which a cache that rolls
 // shares with the GPU's tests, and in tasks/12-finetune.md for Gzipped, from
 // the tests of testutil's profiles, chat and cmd/tokenize, and OASSTDir, and in
-// tasks/12b-cuda.md for GPURequired.
+// tasks/12b-cuda.md for GPURequired, FMA32, MatMulBy, NoSuchFile, Unreadable,
+// and CPUTime, from the tests of gpt.
 package testutil
 
 import (
@@ -187,6 +190,22 @@ func OASSTDir(t testing.TB, file string) string {
 	return dir
 }
 
+// Unreadable takes from the file at path, by chmod, the right to read it, and
+// reports whether that keeps the process from opening it: not on Windows, whose
+// files have a read-only bit and no other, nor for root. A test of a file that
+// may not be read asks it first.
+func Unreadable(t testing.TB, path string) bool {
+	t.Helper()
+	if err := os.Chmod(path, 0); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(path)
+	if err == nil {
+		f.Close()
+	}
+	return err != nil
+}
+
 // ErrWrite is the error of a FailAfter.
 var ErrWrite = errors.New("write failed")
 
@@ -202,15 +221,6 @@ func (w *FailAfter) Write(b []byte) (int, error) {
 		return 0, ErrWrite
 	}
 	return len(b), nil
-}
-
-// OpenFiles returns the number of files the process has open, from /dev/fd,
-// which darwin and linux have; 0 where there is none, so a comparison of two
-// counts passes there. A test compares the counts before and after a call to
-// check that the call closes what it opens.
-func OpenFiles() int {
-	fds, _ := os.ReadDir("/dev/fd")
-	return len(fds)
 }
 
 // FormatRow returns xs as a row of a table an experiment logs, each in format.

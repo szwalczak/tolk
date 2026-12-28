@@ -10,6 +10,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -40,23 +41,28 @@ func TestFailAfter(t *testing.T) {
 	}
 }
 
-// TestOpenFiles: opening a file counts one more, and closing it one fewer.
-// Skips where there is no /dev/fd.
-func TestOpenFiles(t *testing.T) {
-	before := OpenFiles()
-	if before == 0 {
-		t.Skip("no /dev/fd")
+// TestNoSuchFile: the words of the error of opening a file that is not there.
+func TestNoSuchFile(t *testing.T) {
+	_, err := os.Open(filepath.Join(t.TempDir(), "none"))
+	if !errors.Is(err, fs.ErrNotExist) || !strings.HasSuffix(err.Error(), ": "+NoSuchFile) {
+		t.Errorf("opening a file that does not exist: %v, want its end to be %q", err, NoSuchFile)
 	}
-	f, err := os.Create(filepath.Join(t.TempDir(), "f"))
-	if err != nil {
+}
+
+// TestUnreadable: a file that Unreadable reports as such cannot be opened, for
+// want of the right, and any other still holds its bytes. On darwin and linux
+// it does so unless the tests run as root.
+func TestUnreadable(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "f")
+	if err := os.WriteFile(path, []byte("abc"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	open := OpenFiles()
-	if err := f.Close(); err != nil {
-		t.Fatal(err)
+	unreadable := Unreadable(t, path)
+	if want := runtime.GOOS != "windows" && os.Geteuid() != 0; unreadable != want {
+		t.Errorf("Unreadable = %v on %s, want %v", unreadable, runtime.GOOS, want)
 	}
-	if closed := OpenFiles(); open != before+1 || closed != before {
-		t.Errorf("open files: %d before, %d with one open, %d after closing it", before, open, closed)
+	if b, err := os.ReadFile(path); unreadable && !errors.Is(err, fs.ErrPermission) || !unreadable && string(b) != "abc" {
+		t.Errorf("Unreadable = %v, but reading the file gives %q, %v", unreadable, b, err)
 	}
 }
 
@@ -91,9 +97,6 @@ func TestCorpus(t *testing.T) {
 // ends; a name outside fetch's registry panics. Skips without the file, as
 // Corpus does, so that Fetched is never let skip a file that is there.
 func TestFetched(t *testing.T) {
-	if _, err := os.Stat("/dev/fd"); err != nil {
-		t.Skip("no /dev/fd")
-	}
 	text := Corpus(t, "shakespeare") // which its cleaning leaves as it is
 	before, opened := OpenFiles(), false
 	t.Run("open", func(t *testing.T) {

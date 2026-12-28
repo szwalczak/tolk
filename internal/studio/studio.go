@@ -1067,7 +1067,7 @@ func (s *Session) Status() Status {
 		st.PerSec = float64(st.Step-m.first) / st.Elapsed
 		st.Evaluating = m.evaluating.Seconds() / st.Elapsed
 	}
-	if s.state == Training && st.Step > m.first {
+	if s.state == Training && st.PerSec > 0 {
 		st.Left = float64(st.Steps-st.Step) / st.PerSec
 	}
 	return st

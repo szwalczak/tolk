@@ -29,9 +29,10 @@ import (
 // elsewhere, or matmulParallel on every core once m·k·n reaches parallelMin.
 // All of them add the terms of each cᵢⱼ in the order of matmulNaive, so the
 // result does not depend on the choice, nor on the number of cores, nor on the
-// build tag purego (derivation 6). It may depend on the architecture: arm64
-// fuses each step into one multiply-add, rounded once, and amd64 fuses it
-// only from GOAMD64=v3 on.
+// build tag purego (derivation 6). It does depend on the architecture (D4 of
+// tasks/12b-cuda.md): arm64 fuses each step into one multiply-add, rounded
+// once, and amd64 at GOAMD64=v1, which the module is built for, rounds the
+// product and then the sum. TestMatMulBits holds both.
 //
 // Panics unless a and b are 2-D and a.Shape[1] == b.Shape[0].
 func MatMul(a, b *Tensor) *Tensor { return matmul(nil, a, b, true) }

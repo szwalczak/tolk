@@ -170,7 +170,7 @@ func TestRunCheckpointErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, tt := range []struct{ path, want string }{
-		{filepath.Join(tmp, "missing.ckpt"), "missing.ckpt: no such file"},
+		{filepath.Join(tmp, "missing.ckpt"), "missing.ckpt: " + testutil.NoSuchFile},
 		{stoppedAt(t, m, dir, 2, filepath.Join(tmp, "mlp.ckpt")), "mlp.ckpt: the checkpoint is of an mlp, and cmd/train trains a GPT"},
 		{notOne, "loss.ckpt: not a checkpoint"},
 	} {

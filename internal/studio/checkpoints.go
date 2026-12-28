@@ -44,10 +44,11 @@ func (s *Session) path(name string) string { return filepath.Join(s.ckptDir, nam
 
 // Checkpoints returns the names of the checkpoints in the session's directory
 // of checkpoints, sorted, as Save and Load take them: those of its regular files
-// name.ckpt whose name checkName takes. A directory that does not exist has none.
-// It returns the error of reading the directory otherwise. It reads the
-// directory, not the session, so it works in every state, and once the session is
-// closed.
+// name.ckpt whose name checkName takes. A directory that does not exist has none,
+// and on Windows neither has a file in its place, which reads there as one that
+// does not exist. It returns the error of reading the directory otherwise. It
+// reads the directory, not the session, so it works in every state, and once the
+// session is closed.
 func (s *Session) Checkpoints() ([]string, error) {
 	entries, err := os.ReadDir(s.ckptDir)
 	if errors.Is(err, fs.ErrNotExist) {

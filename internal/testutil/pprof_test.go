@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"maps"
+	"runtime"
 	"runtime/pprof"
 	"slices"
 	"strings"
@@ -203,8 +204,10 @@ func spin(n int) uint64 {
 
 // TestReadProfileOfRuntime: a profile that runtime/pprof wrote while spin ran
 // about 0.3 s on one core. Its total is some of that, its flat times add up to
-// it, and spin has most of it. The work is fixed, not the time, so that a
-// loaded machine only makes it slower.
+// it, and spin has at least half of it, or a quarter on Windows. The work is
+// fixed, not the time, so that a loaded machine only makes it slower; but
+// Windows's profiler samples every thread that is not parked, running or not,
+// and on a loaded machine half of the samples were another thread's.
 func TestReadProfileOfRuntime(t *testing.T) {
 	var b bytes.Buffer
 	if err := pprof.StartCPUProfile(&b); err != nil {
@@ -220,10 +223,13 @@ func TestReadProfileOfRuntime(t *testing.T) {
 	for _, d := range p.Flat {
 		sum += d
 	}
-	own := p.Flat["tolk/internal/testutil.spin"]
+	own, least := p.Flat["tolk/internal/testutil.spin"], p.Total/2
+	if runtime.GOOS == "windows" {
+		least = p.Total / 4
+	}
 	t.Logf("total %v, spin %v (x = %d)", p.Total, own, x)
-	if !(p.Total >= 50*time.Millisecond) || sum != p.Total || !(own >= p.Total/2) {
-		t.Errorf("total %v, flat %v in all and %v in spin; want ≥ 50ms, the total, and at least half", p.Total, sum, own)
+	if !(p.Total >= 50*time.Millisecond) || sum != p.Total || !(own >= least) {
+		t.Errorf("total %v, flat %v in all and %v in spin; want ≥ 50ms, the total, and at least %v", p.Total, sum, own, least)
 	}
 }
 

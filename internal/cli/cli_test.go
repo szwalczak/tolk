@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -177,30 +178,57 @@ func noPart(t *testing.T, path string) {
 }
 
 // TestReplaceFile: the file holds what write wrote, a file that exists is
-// replaced, longer or shorter, and no .part file stays. A file opened before
-// the replace still reads its old bytes, since the rename gave the name to a new
-// file (D5 of tasks/08-tinystories.md).
+// replaced, longer or shorter, and the .part file, there while write runs, does
+// not stay.
 func TestReplaceFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "f")
-	var old *os.File
 	for _, text := range []string{"a longer text", "short", "longer again"} {
-		if err := ReplaceFile(path, writeString(text, nil)); err != nil {
+		err := ReplaceFile(path, func(w io.Writer) error {
+			if _, err := os.Stat(path + ".part"); err != nil {
+				t.Errorf("while the file is written: %v", err)
+			}
+			return writeString(text, nil)(w)
+		})
+		if err != nil {
 			t.Fatal(err)
 		}
 		if got := readFile(t, path); got != text {
 			t.Errorf("the file holds %q, want %q", got, text)
 		}
 		noPart(t, path)
-		if old == nil {
-			var err error
-			if old, err = os.Open(path); err != nil {
-				t.Fatal(err)
-			}
-			defer old.Close()
-		}
 	}
-	if b, err := io.ReadAll(old); err != nil || string(b) != "a longer text" {
-		t.Errorf("the file opened first reads %q (%v), want its own %q", b, err, "a longer text")
+}
+
+// TestReplaceFileOpen: a file opened before the replace still reads its old
+// bytes, since the rename gave the name to a new file (D5 of
+// tasks/08-tinystories.md). On Windows the replace is refused instead, and the
+// name keeps the old bytes too, with no .part file beside it.
+func TestReplaceFileOpen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "f")
+	if err := ReplaceFile(path, writeString("old", nil)); err != nil {
+		t.Fatal(err)
+	}
+	old, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer old.Close()
+	want := "new"
+	err = ReplaceFile(path, writeString(want, nil))
+	if runtime.GOOS == "windows" {
+		if !errors.Is(err, os.ErrPermission) {
+			t.Errorf("replacing an open file: %v, want %v", err, os.ErrPermission)
+		}
+		want = "old"
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	if got := readFile(t, path); got != want {
+		t.Errorf("the file holds %q, want %q", got, want)
+	}
+	noPart(t, path)
+	if b, err := io.ReadAll(old); err != nil || string(b) != "old" {
+		t.Errorf("the file opened before reads %q (%v), want its own %q", b, err, "old")
 	}
 }
 

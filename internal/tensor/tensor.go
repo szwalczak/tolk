@@ -10,6 +10,11 @@
 // numbers in, rounded to nearest or stochastically, whose arithmetic stays
 // float32's (bf16.go, tasks/11-modern.md).
 //
+// On amd64 the module is built for GOAMD64=v1, Go's default. From v3 on the
+// compiler fuses x*y + z where both halves are in registers and nowhere else,
+// so matmulBlockedCols would round otherwise than the other kernels, whose
+// bits MatMul promises are the same (D4 of tasks/12b-cuda.md).
+//
 // Conventions:
 //   - Row-major layout: the last index varies fastest.
 //   - Strides are counted in elements, not bytes.

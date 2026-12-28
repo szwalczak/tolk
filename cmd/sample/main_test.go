@@ -517,7 +517,7 @@ func TestRunErrors(t *testing.T) {
 		args             []string
 		want             string
 	}{
-		{"no checkpoint", missing, stories, nil, "missing: no such file"},
+		{"no checkpoint", missing, stories, nil, "missing: " + testutil.NoSuchFile},
 		{"no corpus", ckpt, t.TempDir(), nil, "(run go run ./cmd/tokenize -corpus tinystories"},
 		{"diverged", diverged, chars, nil, "diverged.ckpt: the model diverged at step 0"},
 		{"prompt", charCkpt, chars, []string{"-prompt", "x"}, `prompt "x"`},
