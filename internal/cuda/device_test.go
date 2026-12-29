@@ -260,7 +260,7 @@ func TestGPUTime(t *testing.T) {
 	d := device(t)
 	k := kernel(t, "spin")
 	x := buffer(t, d, 4)
-	step := clockStep()
+	step := testutil.ClockStep()
 	start := time.Now()
 	b := d.Begin()
 	b.Launch(k, [3]int{1, 1, 1}, [3]int{1, 1, 1}, Buf(x, 0, 4), Bytes(uint32(1_000_000)))
@@ -270,22 +270,6 @@ func TestGPUTime(t *testing.T) {
 	if !(0 < gpu && gpu <= wall+step) {
 		t.Errorf("GPU %v, wall %v, in steps of %v", gpu, wall, step)
 	}
-}
-
-// clockStep returns the step by which time.Now moves: about a nanosecond on
-// most systems, but on windows/amd64 a tick of the system's timer (0.5 to
-// 15.6 ms), since Go reads the interrupt time there. An interval of 7.5 ms
-// on the GPU read 7.3 ms on that clock (step 4).
-func clockStep() time.Duration {
-	next := func(t time.Time) time.Time {
-		for {
-			if u := time.Now(); u.Sub(t) > 0 {
-				return u
-			}
-		}
-	}
-	t := next(time.Now())
-	return next(t).Sub(t)
 }
 
 // TestIllegalAddress: a kernel's fault comes back from End by name. The

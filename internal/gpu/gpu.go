@@ -20,13 +20,16 @@
 //   - ops.go and ops.metal: the ops of one entry at a time: the residual
 //     add, the bias, GELU, the embedding and the gather of chosen rows; and
 //     those of phase 11's options (step 7 of tasks/11-modern.md, D7 and
-//     derivation 10 there): SwiGLU, and RoPE's turn of Q and K.
+//     derivation 10 there): SwiGLU, and RoPE's turn of Q and K; and ops.cu,
+//     the same kernels in CUDA C, as sums.cu and rows.cu are beside theirs
+//     (step 6 of tasks/12b-cuda.md).
 //   - sums.go and sums.metal: the sums that give the CPU's bits: the column
-//     sums of a bias's gradient and of LayerNorm's γ and β, in float64 by
-//     integers, all of a pass's in one dispatch (step 7), and the scatter of
-//     the embedding's gradient (D12, derivations 8 and 10).
-//   - rows.go and rows.metal: the ops of one row at a time, a SIMD group
-//     each: LayerNorm, attention's masked softmax (D11) and the
+//     sums of a bias's gradient and of LayerNorm's γ and β, in float64, by
+//     integers where the GPU has none, all of a pass's in one dispatch (step
+//     7), and the scatter of the embedding's gradient (D12, derivations 8 and
+//     10).
+//   - rows.go and rows.metal: the ops of one row at a time, a SIMD group or
+//     a warp each: LayerNorm, attention's masked softmax (D11) and the
 //     cross-entropy, within derivation 10's bounds of the CPU's; and
 //     RMSNorm (step 7 of tasks/11-modern.md).
 //   - model.go: the GPT on the GPU, over the memory of the CPU's gpt.Model
@@ -64,8 +67,7 @@ import (
 )
 
 // The MSL of the package's kernels, compiled into one library, and their
-// CUDA C, into one module: the product's alone until step 6 of
-// tasks/12b-cuda.md.
+// CUDA C, into one module (cudaSource).
 var (
 	//go:embed matmul.metal
 	matmulSrc string
@@ -77,6 +79,12 @@ var (
 	rowsSrc string
 	//go:embed matmul.cu
 	matmulCU string
+	//go:embed ops.cu
+	opsCU string
+	//go:embed sums.cu
+	sumsCU string
+	//go:embed rows.cu
+	rowsCU string
 )
 
 // Context is the GPU and the package's kernels, ready to run. New makes one
@@ -122,11 +130,10 @@ const group = 256
 // kernels compiled from their embedded source, once a process (D5). Its
 // error is ErrNoDevice where this build reaches no GPU (D3), with each
 // device's reason, with which tests skip, or the device's error at the
-// kernels. A device that has the products alone is ErrNoDevice too (whole).
-func New() (*Context, error) { return whole(newOnce()) }
+// kernels.
+func New() (*Context, error) { return newOnce() }
 
-// newOnce is New's Context, made once a process, which may have the products
-// alone: the tests of the products take it as it is.
+// newOnce is New's Context, made once a process.
 var newOnce = sync.OnceValues(func() (*Context, error) {
 	dev, err := openMetal()
 	if errors.Is(err, ErrNoDevice) {
@@ -138,25 +145,8 @@ var newOnce = sync.OnceValues(func() (*Context, error) {
 	return open(dev)
 })
 
-// whole returns c, or ErrNoDevice for a Context without the kernels of ops:
-// CUDA's has the products alone until step 6 of tasks/12b-cuda.md, so that
-// the model, and the tests of every package above, do without it until then.
-func whole(c *Context, err error) (*Context, error) {
-	if err != nil {
-		return nil, err
-	}
-	for _, p := range c.pipes() {
-		if *p == nil {
-			return nil, fmt.Errorf("%w: %s has the product's kernels alone, and the CUDA C of the others is step 6's (tasks/12b-cuda.md)",
-				ErrNoDevice, c.Device())
-		}
-	}
-	return c, nil
-}
-
 // open makes the Context of dev: the library, and a pipeline of each kernel.
 // A pipeline does not need its library once made, so the library is released.
-// A kernel of ops whose source the device lacks (errLater) is left nil.
 func open(dev device) (*Context, error) {
 	lib, t, err := dev.kernels()
 	if err != nil {
@@ -171,10 +161,7 @@ func open(dev device) (*Context, error) {
 		return nil, err
 	}
 	for name, p := range c.pipes() {
-		if *p, err = lib.pipeline(name); errors.Is(err, errLater) {
-			continue
-		}
-		if err != nil {
+		if *p, err = lib.pipeline(name); err != nil {
 			return nil, err
 		}
 		if (*p).MaxThreads() < group || (*p).Width() != 32 {

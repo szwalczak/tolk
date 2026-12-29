@@ -69,14 +69,3 @@ func compileMSL(t testing.TB, c *Context, source string) library {
 	t.Cleanup(lib.Release)
 	return metalLibrary{lib}
 }
-
-// kernelMSL is the kernel name of lib, which t's cleanup releases.
-func kernelMSL(t testing.TB, lib library, name string) pipeline {
-	t.Helper()
-	p, err := lib.pipeline(name)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(p.Release)
-	return p
-}

@@ -7,16 +7,17 @@ import (
 )
 
 // The ops of one row at a time (step 5), and RMSNorm (step 7 of
-// tasks/11-modern.md): a SIMD group a row, rowsPerGroup rows a threadgroup
-// (rows.metal). The CPU computes each row in float64 and rounds once; the GPU
-// has no float64, so these keep a bound, not the bits:
-// derivation 10's, which carries one rounding an operation of the kernel, the
-// sums' γ of derivation 5, and the errors of exp, log, rsqrt and division
-// measured in ulp (TestMath). A row's bits depend on that row alone and on
-// its length, never on the other rows (D6).
+// tasks/11-modern.md): a SIMD group or a warp a row, rowsPerGroup rows a
+// threadgroup (rows.metal, rows.cu). The CPU computes each row in float64 and
+// rounds once; the kernels compute in float32, so these keep a bound, not the
+// bits: derivation 10's, which carries one rounding an operation of the
+// kernel, the sums' γ of derivation 5, in any order of the lanes, and the
+// errors of exp, log, rsqrt and division in ulp, which TestMath holds the
+// device to (derivation 8 of tasks/12b-cuda.md). A row's bits depend on that
+// row alone and on its length, never on the other rows (D6).
 
-// rowsPerGroup is the rows of a threadgroup, a SIMD group of 32 each, which
-// the kernels count from their threadgroup.
+// rowsPerGroup is the rows of a threadgroup, a SIMD group or a warp of 32
+// each, which the kernels count from their threadgroup.
 const rowsPerGroup = group / 32
 
 // rowGrid is the grid of a row kernel over n rows.
@@ -24,7 +25,7 @@ func rowGrid(n int) (groups, threads [3]int) {
 	return [3]int{ceilDiv(n, rowsPerGroup), 1, 1}, [3]int{32 * rowsPerGroup, 1, 1}
 }
 
-// normParams is the MSL struct NormParams of rows.metal.
+// normParams is the struct NormParams of rows.metal and rows.cu.
 type normParams struct {
 	N, D uint32
 	Eps  float32
@@ -150,7 +151,7 @@ func (c *Context) normDx(b *Batch, p pipeline, dx, dy, xhat, r, gamma Mat) {
 	b.dispatch(p, g, t, arg(dy), arg(xhat), arg(r), arg(gamma), arg(dx), normArgs(dy))
 }
 
-// softmaxParams is the MSL struct SoftmaxParams of rows.metal.
+// softmaxParams is the struct SoftmaxParams of rows.metal and rows.cu.
 type softmaxParams struct{ N, T uint32 }
 
 // Softmax records the masked softmax of attention (D11) over s (n×t), in
@@ -195,7 +196,7 @@ func (c *Context) SoftmaxBackward(b *Batch, da, p Mat) {
 	b.dispatch(c.softmaxBackward, g, t, arg(da), arg(p), constants(softmaxParams{uint32(da.Rows), uint32(da.Cols)}))
 }
 
-// entropyParams is the MSL struct EntropyParams of rows.metal.
+// entropyParams is the struct EntropyParams of rows.metal and rows.cu.
 type entropyParams struct{ N, V, Grad uint32 }
 
 // CrossEntropy records the loss of each row of the logits z (n×v), whose

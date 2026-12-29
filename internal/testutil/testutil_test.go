@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"tolk/internal/dataset"
 	"tolk/internal/fetch"
@@ -531,5 +532,13 @@ func TestGPURequired(t *testing.T) {
 		if r.failed != fails {
 			t.Errorf("LLM_GPU_REQUIRED=%q: failed %v, want %v", env, r.failed, fails)
 		}
+	}
+}
+
+// TestClockStep: the wall clock's step is positive and at most the 15.6 ms of
+// Windows's default timer.
+func TestClockStep(t *testing.T) {
+	if s := ClockStep(); !(0 < s && s <= 15625*time.Microsecond) {
+		t.Errorf("the clock's step %v, want within (0, 15.625 ms]", s)
 	}
 }

@@ -15,22 +15,7 @@ import (
 // compile, fails t.
 func testContext(t testing.TB) *Context {
 	t.Helper()
-	return contextOf(t, New)
-}
-
-// productContext is testContext for a test of the products alone: newOnce's
-// Context, whose device may have no other kernel, as CUDA's until step 6 of
-// tasks/12b-cuda.md, which New refuses.
-func productContext(t testing.TB) *Context {
-	t.Helper()
-	return contextOf(t, newOnce)
-}
-
-// contextOf returns open's Context, and skips or fails t as testContext
-// says.
-func contextOf(t testing.TB, open func() (*Context, error)) *Context {
-	t.Helper()
-	c, err := open()
+	c, err := New()
 	if errors.Is(err, ErrNoDevice) {
 		testutil.GPURequired(t, err)
 		t.Skip(err)
@@ -39,6 +24,35 @@ func contextOf(t testing.TB, open func() (*Context, error)) *Context {
 		t.Fatal(err)
 	}
 	return c
+}
+
+// pipelineOf is the kernel name of lib, which t's cleanup releases.
+func pipelineOf(t testing.TB, lib library, name string) pipeline {
+	t.Helper()
+	p, err := lib.pipeline(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Release)
+	return p
+}
+
+// onCard reports whether c's device is a card, CUDA's: one that keeps
+// subnormals, whose functions err as NVIDIA documents, and whose launches
+// start as they are recorded (tasks/12b-cuda.md).
+func onCard(c *Context) bool {
+	_, ok := c.dev.(cudaDevice)
+	return ok
+}
+
+// ownKernel is the kernel name of a test's own source for c's device: msl,
+// in Metal's language, or cu, in CUDA C. t's cleanup releases it.
+func ownKernel(t testing.TB, c *Context, name, msl, cu string) pipeline {
+	t.Helper()
+	if onCard(c) {
+		return pipelineOf(t, compileCU(t, c, cu), name)
+	}
+	return pipelineOf(t, compileMSL(t, c, msl), name)
 }
 
 // testBuffer is a buffer of the device and the host's side of it, its

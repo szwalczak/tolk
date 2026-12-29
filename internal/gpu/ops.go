@@ -13,7 +13,8 @@ import (
 // Add records z = x + y, entry by entry: the residual adds of a block,
 // forward (U = X + a) and backward (dX = dU + the branch's). Each entry is
 // one float32 addition, as in tensor.AddInto, so z has the CPU's bits (D6)
-// where no subnormal arises, which the GPU flushes to zero (gpu.go).
+// where no subnormal arises, which the M3 flushes to zero (gpu.go), and on a
+// card everywhere.
 // x, y and z have one shape; z may be x or y itself, and shares no other
 // float32 with them. Nothing is recorded for no entry.
 func (c *Context) Add(b *Batch, z, x, y Mat) {
@@ -30,7 +31,7 @@ func (c *Context) Add(b *Batch, z, x, y Mat) {
 	b.dispatch(c.add, g, t, arg(x), arg(y), arg(z), constants(uint32(n)))
 }
 
-// biasParams is the MSL struct BiasParams of ops.metal.
+// biasParams is the struct BiasParams of ops.metal and ops.cu.
 type biasParams struct{ N, Cols uint32 }
 
 // AddBias records y ← y + 1·biasᵀ: bias (1×cols) added to every row of y
@@ -93,7 +94,7 @@ func (c *Context) GELUBackward(b *Batch, dx, dy, x Mat) {
 	b.dispatch(c.geluBackward, g, t, arg(dy), arg(x), arg(dx), constants(uint32(n)))
 }
 
-// embedParams is the MSL struct EmbedParams of ops.metal.
+// embedParams is the struct EmbedParams of ops.metal and ops.cu.
 type embedParams struct{ N, D, T uint32 }
 
 // Embed records the first line of a pass, E = C[x] + P (gpt.Model's embed):
@@ -126,7 +127,7 @@ func (c *Context) Embed(b *Batch, e, ids, tok, pos Mat, t int) {
 	b.dispatch(c.embed, g, th, arg(ids), arg(tok), arg(pos), arg(e), constants(embedParams{uint32(n), uint32(d), uint32(t)}))
 }
 
-// gatherParams is the MSL struct GatherParams of ops.metal.
+// gatherParams is the struct GatherParams of ops.metal and ops.cu.
 type gatherParams struct{ N, D uint32 }
 
 // Gather records dst[k] = src[rows[k]], a copy of the chosen rows of src
@@ -148,7 +149,7 @@ func (c *Context) Gather(b *Batch, dst, src, rows Mat) {
 	b.dispatch(c.gather, g, t, arg(src), arg(rows), arg(dst), constants(gatherParams{uint32(n), uint32(d)}))
 }
 
-// swigluParams is the MSL struct SwiGLUParams of ops.metal.
+// swigluParams is the struct SwiGLUParams of ops.metal and ops.cu.
 type swigluParams struct{ N, H uint32 }
 
 // SwiGLU records nn.SwiGLU's Forward (step 7 of tasks/11-modern.md): each
@@ -198,7 +199,7 @@ func (c *Context) SwiGLUBackward(b *Batch, dx, dy, x Mat) {
 	b.dispatch(c.swigluBackward, g, t, arg(dy), arg(x), arg(dx), constants(swigluParams{uint32(n * h), uint32(h)}))
 }
 
-// rotaryParams is the MSL struct RotaryParams of ops.metal.
+// rotaryParams is the struct RotaryParams of ops.metal and ops.cu.
 type rotaryParams struct {
 	N, W, Cols, Head, T uint32
 	Sign                float32

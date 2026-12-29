@@ -104,15 +104,14 @@ func ulongs(t *testing.T, c *Context, n int) (*testBuffer, func(i int) uint64) {
 //     subnormal to past its largest, of the midpoints between two float32s,
 //     which are ties, and of NaNs whose payload float32 drops;
 //   - the rounded sum added into a float32, against dst + float32(s) on the
-//     CPU, which keeps subnormals, and the four sums of signed zeros;
-//   - ColSums and ColDots of ±0s, and of no rows, into −0: the CPU's sum
-//     from +0 is +0, which turns the −0 into +0.
+//     CPU, which keeps subnormals, and the four sums of signed zeros.
 //
-// A NaN must give a NaN, whatever its payload.
+// A NaN must give a NaN, whatever its payload. A card has float64, which
+// sums.cu adds in (D11 of tasks/12b-cuda.md), so the test is Metal's.
 func TestFloat64(t *testing.T) {
 	c := testContext(t)
 	lib := compileMSL(t, c, sumsSrc+float64Src)
-	pipe := func(name string) pipeline { return kernelMSL(t, lib, name) }
+	pipe := func(name string) pipeline { return pipelineOf(t, lib, name) }
 	partials, products, roundings, accs := pipe("partials"), pipe("products"), pipe("roundings"), pipe("accs")
 	r := tensor.NewRNG(1)
 	// run runs p on n numbers from the buffers in into out.
@@ -283,31 +282,102 @@ func TestFloat64(t *testing.T) {
 			}
 		}
 	})
+}
 
-	t.Run("zeros", func(t *testing.T) {
-		const neg0 = 1 << 31
-		// x (2×4): the columns −0 −0, +0 −0, −0 +0 and +0 +0; then the sums
-		// of x, of no rows and of x ⊙ x, each into −0s.
-		a := newArena(t, c, spec{2, 4, false}, spec{1, 4, true}, spec{0, 4, false}, spec{1, 4, true}, spec{1, 4, true})
-		copy(a.u(0), []uint32{neg0, 0, neg0, 0, neg0, neg0, 0, 0})
-		for _, i := range []int{1, 3, 4} {
-			for k := range a.u(i) {
-				a.u(i)[k] = neg0
-			}
+// TestColSumsStops: ColSums writes its dst's columns and no float32 after
+// them, though its grid has threads past the last column: a sentinel of 1
+// right after dst keeps its bits. The arenas' canaries cannot show it: they
+// are NaNs, and an addition into a NaN keeps its bits where a device keeps a
+// NaN's payload, as the CPU does, and the emulator of step 6 of
+// tasks/12b-cuda.md on it.
+func TestColSumsStops(t *testing.T) {
+	c := testContext(t)
+	const rows, cols = 4, 3
+	m := newTestBuffer(t, c, rows*cols+cols+1)
+	for i := range rows * cols {
+		m.host[i] = 1
+	}
+	sentinel := rows*cols + cols
+	m.host[sentinel] = 1
+	b := begin(c, m)
+	c.ColSums(b, Dense(m.buf, rows*cols, 1, cols), Dense(m.buf, 0, rows, cols))
+	finish(t, b, m)
+	for j, got := range m.host[rows*cols : sentinel] {
+		if got != rows {
+			t.Errorf("column %d: %g, want %d", j, got, rows)
 		}
-		a.run(t, c, func(b *Batch) {
-			c.ColSums(b, a.mats[1], a.mats[0])
-			c.ColSums(b, a.mats[3], a.mats[2])
-			c.ColDots(b, a.mats[4], a.mats[0], a.mats[0])
-		})
-		for _, i := range []int{1, 3, 4} {
-			for k, got := range a.u(i) {
-				if got != 0 {
-					t.Errorf("sums %d, column %d: %#x, want +0", i, k, got)
-				}
-			}
+	}
+	if got := m.host[sentinel]; got != 1 {
+		t.Errorf("the float32 after dst: %g, want 1", got)
+	}
+}
+
+// TestColSumsZeros: ColSums and ColDots of ±0s, and of no rows, into −0
+// give +0: the CPU's sum from +0 is +0, which turns the −0 into +0.
+func TestColSumsZeros(t *testing.T) {
+	c := testContext(t)
+	const neg0 = 1 << 31
+	// x (2×4): the columns −0 −0, +0 −0, −0 +0 and +0 +0; then the sums
+	// of x, of no rows and of x ⊙ x, each into −0s.
+	a := newArena(t, c, spec{2, 4, false}, spec{1, 4, true}, spec{0, 4, false}, spec{1, 4, true}, spec{1, 4, true})
+	copy(a.u(0), []uint32{neg0, 0, neg0, 0, neg0, neg0, 0, 0})
+	for _, i := range []int{1, 3, 4} {
+		for k := range a.u(i) {
+			a.u(i)[k] = neg0
 		}
+	}
+	a.run(t, c, func(b *Batch) {
+		c.ColSums(b, a.mats[1], a.mats[0])
+		c.ColSums(b, a.mats[3], a.mats[2])
+		c.ColDots(b, a.mats[4], a.mats[0], a.mats[0])
 	})
+	for _, i := range []int{1, 3, 4} {
+		for k, got := range a.u(i) {
+			if got != 0 {
+				t.Errorf("sums %d, column %d: %#x, want +0", i, k, got)
+			}
+		}
+	}
+}
+
+// TestColSumsBits: ColSums and ColDots give the CPU's bits (colSumsCPU) on
+// float32s of every kind, which TestSumColumns' normal numbers never reach,
+// into gradients of every kind: column by column, subnormals and the least
+// normals, zeros and subnormals alone, numbers near float32's largest, whose
+// sums leave its range, normal numbers within 40 binades, any bits with
+// infinities and NaNs among them, numbers near 1, and any finite numbers. A
+// NaN gives a NaN, whatever its payload. The M3 carries float64 in integers
+// (TestFloat64), and a card adds in its own (D11 of tasks/12b-cuda.md): this
+// is each device's check of its whole kernel.
+func TestColSumsBits(t *testing.T) {
+	c := testContext(t)
+	const rows, cols = 40, 7
+	binades := [cols][2]int{{0, 1}, {0, 0}, {253, 254}, {100, 140}, {0, 255}, {120, 130}, {1, 254}}
+	a := newArena(t, c, spec{rows, cols, false}, spec{rows, cols, false}, spec{1, cols, true}, spec{1, cols, true})
+	r := tensor.NewRNG(1)
+	for _, i := range []int{0, 1, 2, 3} {
+		for k := range a.u(i) {
+			b := binades[k%cols]
+			a.u(i)[k] = bits32(r, b[0], b[1])
+		}
+	}
+	sums := colSumsCPU(a.f(2), a.f(0), nil, rows, cols)
+	dots := colSumsCPU(a.f(3), a.f(0), a.f(1), rows, cols)
+	a.run(t, c, func(b *Batch) {
+		c.ColSums(b, a.mats[2], a.mats[0])
+		c.ColDots(b, a.mats[3], a.mats[0], a.mats[1])
+	})
+	for j := range cols {
+		for _, s := range []struct {
+			name      string
+			got, want float32
+		}{{"ColSums", a.f(2)[j], sums[j]}, {"ColDots", a.f(3)[j], dots[j]}} {
+			got, want := math.Float32bits(s.got), math.Float32bits(s.want)
+			if !sameBits(uint64(got), uint64(want), isNaN32) {
+				t.Errorf("%s, column %d (binades %v): %#x (%g), want the CPU's %#x (%g)", s.name, j, binades[j], got, s.got, want, s.want)
+			}
+		}
+	}
 }
 
 // TestSortRows: SortRows sorts the rows by their keys, stably, so that the

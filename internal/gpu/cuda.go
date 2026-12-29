@@ -1,7 +1,6 @@
 package gpu
 
 import (
-	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -60,11 +59,20 @@ func (d cudaDevice) newMemory(bytes int) memory {
 }
 
 func (d cudaDevice) kernels() (library, tile, error) {
-	lib, err := d.compile(matmulCU + theCUDATile.instance())
+	lib, err := d.compile(cudaSource(theCUDATile))
 	if err != nil {
 		return nil, nil, err
 	}
 	return lib, theCUDATile, nil
+}
+
+// cudaSource is the CUDA C of the package's kernels, one module (D10 of
+// tasks/12b-cuda.md): matmul.cu with the instances of the tile t, then
+// ops.cu, sums.cu and rows.cu, after the one number they take from Go,
+// maxSums, the length of col_sums' table of jobs. Each file names itself by a
+// #line, by which NVRTC's log names a place.
+func cudaSource(t cudaTile) string {
+	return fmt.Sprintf("#define MAX_SUMS %d\n", maxSums) + matmulCU + t.instance() + opsCU + sumsCU + rowsCU
 }
 
 // compile compiles the CUDA C src into a library (cuda.Device.Compile).
@@ -83,11 +91,6 @@ type cudaMemory struct{ *cuda.Buffer }
 
 func (m cudaMemory) view() []float32 { return nil }
 
-// errLater is the library's error for a kernel of ops: until step 6 of
-// tasks/12b-cuda.md, CUDA C is written for the products alone. open leaves
-// those pipelines nil, and New refuses the Context (whole).
-var errLater = errors.New("gpu: the CUDA C of this kernel is step 6's (tasks/12b-cuda.md)")
-
 // cudaLibrary is a module of CUDA C. A module's kernels go with it, where a
 // Metal pipeline outlives its library: so the module is unloaded once the
 // library and every pipeline made of it are released. The Context's
@@ -101,11 +104,8 @@ type cudaLibrary struct {
 }
 
 // pipeline is the kernel named by name and consts (cudaKernel), which the
-// source compiled the instances of, or errLater for a kernel of ops.
+// source compiled the instances of.
 func (l *cudaLibrary) pipeline(name string, consts ...uint32) (pipeline, error) {
-	if _, op := new(ops).pipes()[name]; op {
-		return nil, errLater
-	}
 	k, err := l.mod.Kernel(cudaKernel(name, consts...))
 	if err != nil {
 		return nil, err

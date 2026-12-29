@@ -96,8 +96,10 @@ type Model struct {
 }
 
 // passTime is what a pass took, which a profile reads (step 8): the CPU's
-// time to record its batch, from Begin, and End's, which commits the batch
-// and waits for it; and the GPU's time within End, by its clock.
+// time to record its batch, from Begin, and End's, which waits for it; and
+// the GPU's time, by its clock. On Metal that lies within End's, which
+// commits the batch; on a card it starts in the recording, since each launch
+// starts as it is recorded, and End only waits for the last.
 type passTime struct{ record, end, gpu time.Duration }
 
 // linear is an nn.Linear's parameters as matrices of the weights' buffer:

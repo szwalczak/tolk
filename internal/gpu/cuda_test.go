@@ -114,6 +114,30 @@ func TestCUDAKernel(t *testing.T) {
 	}
 }
 
+// TestCUDASource: the module's source defines MAX_SUMS as maxSums, then has
+// matmul.cu, the tile's instances, ops.cu, sums.cu and rows.cu in that
+// order, each named by its #line, and a kernel of C linkage for every
+// pipeline of ops, under its name: what open asks the module for.
+func TestCUDASource(t *testing.T) {
+	src := cudaSource(theCUDATile)
+	if want := fmt.Sprintf("#define MAX_SUMS %d\n", maxSums); !strings.HasPrefix(src, want) {
+		t.Errorf("the source begins %q, want %q", src[:min(len(src), 40)], want)
+	}
+	at := 0
+	for _, f := range []string{"matmul.cu", theCUDATile.name(), "ops.cu", "sums.cu", "rows.cu"} {
+		i := strings.Index(src, fmt.Sprintf("#line 1 %q\n", f))
+		if i < at {
+			t.Errorf("%s's #line at %d, want after %d", f, i, at)
+		}
+		at = i
+	}
+	for name := range new(ops).pipes() {
+		if n := strings.Count(src, `extern "C" __global__ void `+name+"("); n != 1 {
+			t.Errorf("%d kernels %s, want 1", n, name)
+		}
+	}
+}
+
 // TestOpenCUDA: where there is no CUDA, openCUDA's error is ErrNoDevice
 // with both reasons, the one of no Metal first; and where there is no Metal
 // either, as under purego, so is New's: it tried CUDA after Metal.
@@ -127,18 +151,18 @@ func TestOpenCUDA(t *testing.T) {
 	if d != nil || !errors.Is(err, ErrNoDevice) || !strings.HasPrefix(err.Error(), noMetal.Error()+"; cuda: ") {
 		t.Errorf("openCUDA = %v, %v; want ErrNoDevice after %q", d, err, noMetal)
 	}
-	if _, err := newOnce(); err != nil && !(errors.Is(err, ErrNoDevice) && strings.Contains(err.Error(), "; cuda: ")) {
+	if _, err := New(); err != nil && !(errors.Is(err, ErrNoDevice) && strings.Contains(err.Error(), "; cuda: ")) {
 		t.Errorf("without a GPU, New's error is %v; want ErrNoDevice with CUDA's reason after Metal's", err)
 	}
 }
 
 // TestCUDAContext, on the card: the Context has the products, of warps of
-// 32 and blocks that their launches take, named as on Metal, and until step
-// 6 of tasks/12b-cuda.md no kernel of ops, so New refuses it as ErrNoDevice;
-// its memory's counts are positive and ordered.
+// 32 and blocks that their launches take, named as on Metal, and every other
+// kernel, which open holds to warps of 32 and blocks of group; its memory's
+// counts are positive and ordered.
 func TestCUDAContext(t *testing.T) {
-	c := productContext(t)
-	if _, ok := c.dev.(cudaDevice); !ok {
+	c := testContext(t)
+	if !onCard(c) {
 		t.Skipf("the device is %s", c.Device())
 	}
 	if p := c.plain; p.Width() != 32 || p.MaxThreads() < plainCols*plainRows || p.Name() != "matmul_plain" {
@@ -150,8 +174,10 @@ func TestCUDAContext(t *testing.T) {
 				theCUDATile.name(), theCUDATile.threads())
 		}
 	}
-	if got, err := New(); got != nil || !errors.Is(err, ErrNoDevice) {
-		t.Errorf("New() = %v, %v; want ErrNoDevice until step 6", got, err)
+	for name, p := range c.pipes() {
+		if (*p).Name() != name {
+			t.Errorf("the pipeline of %s is named %s", name, (*p).Name())
+		}
 	}
 	d := c.dev
 	if a, ws, mb := d.Allocated(), d.MaxWorkingSet(), d.MaxBuffer(); !(0 < a && a <= ws && ws == mb) {
@@ -161,10 +187,10 @@ func TestCUDAContext(t *testing.T) {
 }
 
 // TestCUDALibrary, on the card: a module stays while the library or a
-// pipeline of it is held, and goes after the last; each of them panics when
-// released twice.
+// pipeline of it is held, and goes after the last, and a kernel that it
+// lacks holds nothing; each of them panics when released twice.
 func TestCUDALibrary(t *testing.T) {
-	c := productContext(t)
+	c := testContext(t)
 	d, ok := c.dev.(cudaDevice)
 	if !ok {
 		t.Skipf("the device is %s", c.Device())
@@ -178,8 +204,8 @@ func TestCUDALibrary(t *testing.T) {
 		t.Fatal(err)
 	}
 	p2, _ := lib.pipeline("matmul_plain")
-	if _, err := lib.pipeline("add"); !errors.Is(err, errLater) {
-		t.Errorf("a kernel of ops: %v, want errLater", err)
+	if p, err := lib.pipeline("add"); p != nil || err == nil || lib.refs != 3 {
+		t.Errorf("a kernel of ops.cu from matmul.cu's module: %v, %v, and %d holders, want an error and 3", p, err, lib.refs)
 	}
 	lib.Release()
 	testutil.MustPanicWith(t, "the library again", "gpu: a CUDA library released twice", lib.Release)

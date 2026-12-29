@@ -104,7 +104,7 @@ var passes = []string{"S/", "M/", "GPT-2/"}
 //	LLM_LONG=1 go test -v -run TestTileSweep ./internal/gpu
 func TestTileSweep(t *testing.T) {
 	testutil.LongExperiment(t)
-	c := productContext(t)
+	c := testContext(t)
 	tl := tilingOf(t, c)
 	tiles := tl.sweep
 	start := time.Now()
@@ -214,7 +214,7 @@ func TestTileSweep(t *testing.T) {
 // threadgroup memory than the products; one of CUDA's has a thread's part of
 // one row, TM = 1, and the other a tile down that is not a power of 2.
 func TestTiles(t *testing.T) {
-	c := productContext(t)
+	c := testContext(t)
 	tl := tilingOf(t, c)
 	lib := tl.library(t, c, tl.others[:])
 	for _, x := range tl.others {
@@ -261,7 +261,7 @@ func firstDiff(x, y []uint32) int {
 //	go test -v -run TestMatMulRoofline ./internal/gpu
 func TestMatMulRoofline(t *testing.T) {
 	testutil.Experiment(t)
-	c := productContext(t)
+	c := testContext(t)
 	rl, ok := tilingOf(t, c).rooflines[c.Device()]
 	if !ok {
 		t.Skipf("no roofline of %s", c.Device())
@@ -311,7 +311,7 @@ func TestMatMulRoofline(t *testing.T) {
 // pipeline may run. A tile of the library gives its eight pipelines, one for
 // each variant, named by the tile.
 func TestNewTiled(t *testing.T) {
-	c := productContext(t)
+	c := testContext(t)
 	tl := tilingOf(t, c)
 	tiles := []tile{tl.ok}
 	for _, r := range tl.refused {

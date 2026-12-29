@@ -295,7 +295,11 @@ func kindTimes(g *Model, ids []uint16, ends []int) (times map[string]time.Durati
 //     the LayerNorms, SwiGLU in the place of GELU, two turns a block, Q and
 //     K's and dQ and dK's, the gather of C's rows in the place of the
 //     embedding, and one scatter, with no P.
-//   - The pass keeps its times: 0 < the GPU's ≤ End's, and recording > 0.
+//   - The pass keeps its times: recording > 0, and 0 < the GPU's ≤ End's on
+//     Metal, which commits the batch in End, or the whole pass's on a card,
+//     whose launches start as they are recorded; give or take a step of the
+//     wall clock, which on Windows moves by ticks. Recording this pass takes
+//     about a millisecond, past a tick of the T4's machine.
 //   - Only cuts the model's pass: cut to the products of the Linears and the
 //     head, from zeroed gradients, it gives every matrix a gradient but P,
 //     whose gradient is a scatter's, and every vector none, since their
@@ -328,8 +332,12 @@ func TestPassKinds(t *testing.T) {
 			if got := kindCounts(g, ids, ends); !maps.Equal(got, tt.want) {
 				t.Errorf("a pass's dispatches by kind: %v, want %v", got, tt.want)
 			}
-			if p := g.last; !(p.gpu > 0 && p.gpu <= p.end && p.record > 0) {
-				t.Errorf("the pass's times %+v, want 0 < gpu ≤ end and record > 0", p)
+			p, within := g.last, g.last.end
+			if onCard(ctx) {
+				within += p.record
+			}
+			if step := testutil.ClockStep(); !(p.gpu > 0 && p.gpu <= within+step && p.record > 0) {
+				t.Errorf("the pass's times %+v, want 0 < gpu ≤ %v + a step of the clock, %v, and record > 0", p, within, step)
 			}
 			for _, kind := range []string{"products of the Linears and the head", "none"} {
 				g.ZeroGrad()

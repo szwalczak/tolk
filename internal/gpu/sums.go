@@ -25,12 +25,13 @@ const colGroup = 32
 //
 // summed in float64 over the rows in order from +0 and rounded once, as
 // nn.Linear's Backward adds the column sums of dY into its bias's gradient,
-// and nn.LayerNorm's into dβ. The GPU has no float64: sums.metal adds in it
+// and nn.LayerNorm's into dβ. The M3 has no float64: sums.metal adds in it
 // by integers, rounding to nearest, ties to even, as float64's addition does
-// (derivation 10). So dst has the CPU's bits, and a sum that reaches float32's
-// infinity, or holds a NaN, gives the CPU's infinity or a NaN. dst shares no
-// float32 with x. At rows = 0, dst gains +0, which leaves its bits but for
-// −0, as on the CPU. It is SumColumns of one sum.
+// (derivation 10). A card has it, in which sums.cu adds (D11 of
+// tasks/12b-cuda.md). So dst has the CPU's bits, and a sum that reaches
+// float32's infinity, or holds a NaN, gives the CPU's infinity or a NaN. dst
+// shares no float32 with x. At rows = 0, dst gains +0, which leaves its bits
+// but for −0, as on the CPU. It is SumColumns of one sum.
 func (c *Context) ColSums(b *Batch, dst, x Mat) { c.SumColumns(b, Sum{Dst: dst, X: x}) }
 
 // ColDots records dst += the column sums of x ⊙ y,
@@ -50,11 +51,12 @@ func (c *Context) ColDots(b *Batch, dst, x, y Mat) { c.SumColumns(b, Sum{Dst: ds
 // ColDots does, if Y has a buffer.
 type Sum struct{ Dst, X, Y Mat }
 
-// sumJob is the MSL struct SumJob of sums.metal, field for field.
+// sumJob is the struct SumJob of sums.metal and sums.cu, field for field.
 type sumJob struct{ X, Y, Dst, Rows, Cols, First, Dot uint32 }
 
 // maxSums is the sums of one dispatch of col_sums: as many as the 4 KiB of
-// a kernel's constants hold on Metal (metal.Bytes), at the 28 bytes of a sumJob.
+// a kernel's constants hold on Metal (metal.Bytes), at the 28 bytes of a
+// sumJob. sums.cu takes the table by value, of maxSums jobs (cudaSource).
 const maxSums = int(4096 / unsafe.Sizeof(sumJob{}))
 
 // SumColumns records every sum of sums, each as ColSums records it, or as
@@ -154,7 +156,7 @@ func SortRows(order, keys []uint32, v int) {
 	}
 }
 
-// scatterParams is the MSL struct ScatterParams of sums.metal.
+// scatterParams is the struct ScatterParams of sums.metal and sums.cu.
 type scatterParams struct{ N, D uint32 }
 
 // ScatterAdd records the scatter-add of D12: each row r of src (n×d) added
@@ -164,10 +166,11 @@ type scatterParams struct{ N, D uint32 }
 //	dst[k] ← (((dst[k] + src[r₁]) + src[r₂]) + …),   r₁ < r₂ < … the rows of key k
 //
 // in float32. These are the additions of nn.Embedding's Backward in its
-// order, so dst has the CPU's bits where no subnormal arises, which the GPU
-// flushes to zero (gpu.go): dC from dE and the ids, and dP from dE and the
-// positions. A thread adds one column of one key's rows, so no two
-// threads write one float32, and none needs an atomic add (derivation 8).
+// order, so dst has the CPU's bits where no subnormal arises, which the M3
+// flushes to zero (gpu.go), and on a card everywhere: dC from dE and the
+// ids, and dP from dE and the positions. A thread adds one column of one
+// key's rows, so no two threads write one float32, and none needs an atomic
+// add (derivation 8).
 // dst shares no float32 with src or order.
 //
 // It panics, beside the checks of dense, apart and indices, unless the keys

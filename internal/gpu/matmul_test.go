@@ -368,7 +368,7 @@ func attentionProducts() []product {
 // TestMatMul: MatMul's table, on the tiled kernel and on the plain one of
 // step 3, unchanged (productTable).
 func TestMatMul(t *testing.T) {
-	c := productContext(t)
+	c := testContext(t)
 	for _, k := range kernels(c) {
 		t.Run(k.name, func(t *testing.T) { productTable(t, c, k.mul) })
 	}
@@ -406,7 +406,7 @@ func productTable(t *testing.T, c *Context, mul mulFunc) {
 //     sum of −0 (TestMatMulSignedZero). On CUDA each thread adds its terms
 //     by fmaf, and stops at k (derivation 7 of tasks/12b-cuda.md).
 func TestMatMulIsCPU(t *testing.T) {
-	c := productContext(t)
+	c := testContext(t)
 	var ps []product
 	for _, p := range shapeProducts() {
 		p.alpha, p.beta = 1, 0
@@ -451,7 +451,7 @@ func isCPU(t *testing.T, c *Context, mul mulFunc, ps []product) {
 // fma(0, 0, −0) is +0. Each device's own behavior is asserted, as
 // TestSubnormals asserts it.
 func TestMatMulSignedZero(t *testing.T) {
-	c := productContext(t)
+	c := testContext(t)
 	_, metal := c.dev.(metalDevice)
 	for _, k := range []int{1, 2, 9, 17} {
 		a, b := tensor.New(1, k), tensor.New(k, 1)
@@ -487,7 +487,7 @@ func TestMatMulSignedZero(t *testing.T) {
 // a batch's or a 1×1's first entry, as well as at its rows. A Mat with no
 // entry spans nothing, even with rows wider than their entries.
 func TestMatMulChecks(t *testing.T) {
-	c := productContext(t)
+	c := testContext(t)
 	buf, other := newTestBuffer(t, c, 100).buf, newTestBuffer(t, c, 100).buf
 	a, bm, dst := Dense(buf, 0, 2, 3), Dense(buf, 6, 3, 4), Dense(buf, 18, 2, 4)
 	with := func(m Mat, f func(*Mat)) Mat { f(&m); return m }
@@ -669,7 +669,7 @@ func (p benchProduct) operands(b testing.TB, c *Context, fill func(i int) float3
 //
 //	go test -run '^$' -bench MatMul ./internal/gpu
 func BenchmarkMatMul(b *testing.B) {
-	c := productContext(b)
+	c := testContext(b)
 	for _, k := range kernels(c) {
 		b.Run(k.name, func(b *testing.B) {
 			for _, p := range benchProducts {

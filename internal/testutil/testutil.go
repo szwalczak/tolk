@@ -31,7 +31,7 @@
 // shares with the GPU's tests, and in tasks/12-finetune.md for Gzipped, from
 // the tests of testutil's profiles, chat and cmd/tokenize, and OASSTDir, and in
 // tasks/12b-cuda.md for GPURequired, NoSuchFile, Unreadable, and CPUTime, from
-// the tests of gpt.
+// the tests of gpt, and ClockStep, from the tests of cuda.
 package testutil
 
 import (
@@ -47,6 +47,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"tolk/internal/dataset"
 	"tolk/internal/fetch"
@@ -398,4 +399,22 @@ func GPURequired(t testing.TB, err error) {
 	if os.Getenv("LLM_GPU_REQUIRED") == "1" {
 		t.Fatal(err)
 	}
+}
+
+// ClockStep returns the step by which time.Now moves: about a nanosecond on
+// most systems, but on windows/amd64 a tick of the system's timer (0.5 to
+// 15.6 ms; 394 µs on the T4's machine), since Go reads the interrupt time
+// there. An interval of 7.5 ms on the GPU read 7.3 ms on that clock (step 4
+// of tasks/12b-cuda.md), so a test that sets a GPU's time against the wall
+// clock's allows one step.
+func ClockStep() time.Duration {
+	next := func(t time.Time) time.Time {
+		for {
+			if u := time.Now(); u.Sub(t) > 0 {
+				return u
+			}
+		}
+	}
+	t := next(time.Now())
+	return next(t).Sub(t)
 }

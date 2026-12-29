@@ -22,7 +22,6 @@ type fakeDevice struct {
 	width, threads int    // of every pipeline
 	noKernels      error  // kernels' error, if any
 	noPipeline     string // the kernel that the library lacks, if any
-	productsOnly   bool   // the library has the products alone, as CUDA's before step 6 (errLater)
 	fails          error  // the error of every batch, if any
 
 	copies     []string       // each copy of its batches: "up", "zero" or "down", and its float32s
@@ -72,9 +71,6 @@ type fakeLibrary struct{ d *fakeDevice }
 func (l fakeLibrary) pipeline(name string, _ ...uint32) (pipeline, error) {
 	if name == l.d.noPipeline {
 		return nil, errors.New("no kernel " + name)
-	}
-	if _, op := new(ops).pipes()[name]; op && l.d.productsOnly {
-		return nil, errLater
 	}
 	return fakePipeline{name, l.d.width, l.d.threads}, nil
 }
@@ -143,39 +139,6 @@ func TestOpenErrors(t *testing.T) {
 		if d.held != 0 {
 			t.Errorf("%s: %d libraries not released", tt.name, d.held)
 		}
-	}
-}
-
-// TestProductsOnly: a device whose library has the products alone, as CUDA's
-// until step 6 of tasks/12b-cuda.md, gives open a Context with both
-// products and no kernel of ops, and its library released; whole refuses
-// it, by ErrNoDevice with the device's name, and passes a whole Context and
-// an error as they are.
-func TestProductsOnly(t *testing.T) {
-	d := newFake()
-	d.productsOnly = true
-	c := fakeContext(t, d)
-	if c.plain == nil || c.tiled == nil || slices.ContainsFunc(c.tiled.pipes[:], func(p pipeline) bool { return p == nil }) {
-		t.Errorf("the products' pipelines: %v and %v", c.plain, c.tiled)
-	}
-	for name, p := range c.pipes() {
-		if *p != nil {
-			t.Errorf("%s: %v, want no pipeline", name, *p)
-		}
-	}
-	if d.held != 0 {
-		t.Errorf("%d libraries not released", d.held)
-	}
-	if got, err := whole(c, nil); got != nil || !errors.Is(err, ErrNoDevice) || !strings.Contains(err.Error(), "fake has the product's kernels alone") {
-		t.Errorf("whole of the products alone = %v, %v; want ErrNoDevice", got, err)
-	}
-	all := fakeContext(t, newFake())
-	if got, err := whole(all, nil); got != all || err != nil {
-		t.Errorf("whole of every kernel = %v, %v; want the Context", got, err)
-	}
-	failed := errors.New("no source")
-	if got, err := whole(nil, failed); got != nil || err != failed {
-		t.Errorf("whole of an error = %v, %v; want the error", got, err)
 	}
 }
 
