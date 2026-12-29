@@ -41,6 +41,12 @@ func (d metalDevice) newMemory(bytes int) memory {
 	return metalMemory{d.NewBuffer(bytes), d.apart}
 }
 
+// lock gives the copying Metal's mirrors Go's plain memory, which it copies
+// within Go's memory as any other.
+func (d metalDevice) lock(n int) ([]float32, func(), error) {
+	return make([]float32, n), func() {}, nil
+}
+
 func (d metalDevice) kernels() (library, tile, error) {
 	lib, err := d.Compile(matmulSrc + opsSrc + sumsSrc + rowsSrc + theMetalTile.instance())
 	if err != nil {

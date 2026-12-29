@@ -1,6 +1,7 @@
 package gpu
 
 import (
+	"fmt"
 	"slices"
 
 	"tolk/internal/gpt"
@@ -180,9 +181,61 @@ func (g *Model) eval(ids []uint16, t, k int) acts {
 	return a
 }
 
+// Reserve makes room on the device for the largest passes of a run, before
+// its first (D9 of tasks/12b-cuda.md): a training pass of n rows in windows
+// of t, as LossGrad's of n/T windows or LossGradPadded's of n rows padded to
+// t, and an evaluation's batch of gpt.Config.Batches, EvalWindows(T) windows
+// of T, every row of either through the head. It grows the arena to the
+// larger of the two now, so that no pass of the run fails for memory midway.
+// If the device has not the bytes free, it returns an error that names what
+// the passes need and what the device has, and allocates nothing.
+//
+// Panics as a pass does (check), and unless 1 ≤ t ≤ T and n is a positive
+// multiple of t.
+func (g *Model) Reserve(n, t int) error {
+	c := g.m.Config
+	if t < 1 || t > c.T || n < 1 || n%t != 0 {
+		panic(fmt.Sprintf("gpu: Reserve of %d rows in windows of t = %d, want 1 ≤ t ≤ %d and n a positive multiple of t", n, t, c.T))
+	}
+	g.check()
+	_, train := g.layout(nil, n, t, n, true)
+	e := c.EvalWindows(c.T) * c.T
+	_, eval := g.layout(nil, e, c.T, e, false)
+	need, held := 4*max(train, eval), g.arena.bytes()
+	if need <= held {
+		return nil
+	}
+	if free := g.ctx.free() + held; need > free { // the arena's buffer goes before the new one comes (grown.get)
+		return fmt.Errorf("gpu: the passes of %d rows in windows of %d need %s of %s for their matrices, beside the model's %s, and it has %s free (D9 of tasks/12b-cuda.md)",
+			n, t, megabytes(need), g.ctx.Device(), megabytes(g.Held()-held), megabytes(free))
+	}
+	g.arena.get(g.ctx, need/4)
+	return nil
+}
+
+// Held returns the bytes of the device's memory that the model holds: the
+// mirrors of its weights and gradients, RoPE's table, and the arena, which
+// grows to the largest pass and stays. Panics as a pass does (check).
+func (g *Model) Held() int {
+	g.check()
+	n := g.weights.buf.Len() + g.grads.buf.Len() + g.arena.bytes()
+	if g.rope != nil {
+		n += g.rope.buf.Len()
+	}
+	return n
+}
+
 // grown is a buffer of the device that the passes reuse, which grows to the
 // largest of them.
 type grown struct{ buf *Buffer }
+
+// bytes is the buffer's length, 0 without one.
+func (s *grown) bytes() int {
+	if s.buf == nil {
+		return 0
+	}
+	return s.buf.Len()
+}
 
 // get returns the buffer, which holds n ≥ 1 float32s at least: if it holds
 // fewer, or there is none, it first makes one of n, and releases the old. A

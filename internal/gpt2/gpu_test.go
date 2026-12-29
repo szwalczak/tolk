@@ -236,6 +236,14 @@ func TestGPT2PaddedBatchGPU(t *testing.T) {
 // bar is 1,053 ids a second. The peak is the process's, so it runs alone.
 // Skips without GPT-2's files, the corpus or a GPU.
 //
+// On a device with memory of its own LossesAt uploads the weights once,
+// before its first pass (D9 of tasks/12b-cuda.md; step 7 there, after an
+// upload a pass took 55% of this scoring on the T4). So it also logs the
+// scoring's passes; the time of a pass of one id, best of three, which is
+// little more than an upload of the weights and a pass's launches, and its
+// share of the scoring; and the device's memory that the model holds
+// (Model.Held), the card's peak. Phase 10b's M3 scored 2,377 ids a second.
+//
 //	LLM_LONG=1 go test -v -run 'TestGPT2EvalCostGPU$' ./internal/gpt2
 func TestGPT2EvalCostGPU(t *testing.T) {
 	testutil.LongExperiment(t)
@@ -248,6 +256,20 @@ func TestGPT2EvalCostGPU(t *testing.T) {
 	if rate < 1053 {
 		t.Logf("D14 of tasks/10b-gpu.md asks for 1,053 ids a second or more")
 	}
+	var b gpt.Batch
+	passes := 0
+	for range g.Shape().Batches(&b, ids, val, evalStride) {
+		passes++
+	}
+	one := time.Duration(math.MaxInt64)
+	for range 3 {
+		start := time.Now()
+		g.LogitsAt(ids[:1], 1, nil)
+		one = min(one, time.Since(start))
+	}
+	took := time.Duration(float64(len(val)) / rate * float64(time.Second))
+	t.Logf("%d passes, one upload; a pass of one id, its upload and launches, %v, %.1f%% of the scoring; the model holds %.2f GB of %s",
+		passes, one.Round(10*time.Microsecond), 100*one.Seconds()/took.Seconds(), float64(g.Held())/1e9, g.Device())
 }
 
 // phase10Val is the val of each corpus in bits a byte, as GPT-2 scored it on

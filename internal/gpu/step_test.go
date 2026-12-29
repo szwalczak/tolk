@@ -64,7 +64,8 @@ type stepper struct {
 }
 
 // newStepper returns the step of the shape c at b windows, on the GPU of ctx
-// if gpu, whose model tb's end releases.
+// if gpu, whose model tb's end releases. A stepper times its steps, so on the
+// GPU D9's check is off until then (unchecked).
 func newStepper(tb testing.TB, ctx *Context, c gpt.Config, b int, gpu bool) stepper {
 	m := gpt.New(c, tensor.NewRNG(1))
 	s := stepper{m: m, params: m.Params(), opt: optim.NewAdamW(m.Params(), optim.AdamBeta1, optim.AdamBeta2, 0.01)}
@@ -75,6 +76,7 @@ func newStepper(tb testing.TB, ctx *Context, c gpt.Config, b int, gpu bool) step
 			tb.Fatal(err)
 		}
 		tb.Cleanup(g.Release)
+		unchecked(tb)
 		s.m, s.g = g, g
 	}
 	return s

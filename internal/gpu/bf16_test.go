@@ -203,10 +203,17 @@ func sameShare(got, want []float32, n int) float64 {
 //   - LossGrad's loss lies within 10·Δ_b of the CPU's, Δ_b the rows' losses',
 //     and every entry of every gradient within 10·Δ_b of the CPU's, Δ_b that
 //     parameter's.
-//   - On one window, at least half the entries of the gradient of each
-//     Linear's W, and of an untied head's, products of rounded operands,
-//     have the CPU's bits. On all
-//     64 almost none do: each entry sums 2,048 rows, and the backward pass's
+//   - On one window, over bf16Texts texts, the median share of the entries
+//     of the gradient of each Linear's W, and of an untied head's, products
+//     of rounded operands, that have the CPU's bits is at least half. A
+//     product of the backward pass that did not round keeps none on any
+//     text. One text's share is chance: a flip moves its row of dX by a bf16
+//     ulp, which then flips operands of the later products, so the shares
+//     fall along the backward pass from the first flip on. On 20 texts the
+//     least share of a model in GPT-2's layout fell below half on 3 on the
+//     M3 and on 7 on the T4, whose 0.021 on the text of phase 11's test was
+//     the M3's 0.865 (step 7 of tasks/12b-cuda.md). On all 64 windows
+//     almost none do: each entry sums 2,048 rows, and the backward pass's
 //     float32 differences flip about one operand in 500 (step 10's Results).
 //
 // It logs each Δ_b against the float32 model's Δ, the largest ratios of an
@@ -227,9 +234,6 @@ func TestModelBF16(t *testing.T) {
 			cpuGrads, deltas := gradFloorOver(m, ids, ends, bf16Seeds)
 			_, lossDelta := floorOver(m, bf16Seeds, func() []float64 { return rowLosses(m, ids, ends) })
 			cpuLoss := m.LossGrad(ids, ends)
-			m.ZeroGrad()
-			m.LossGrad(ids, ends[:1])
-			cpuOne := grads(m)
 			m.ZeroGrad()
 			plain := c
 			plain.BF16 = false
@@ -294,21 +298,64 @@ func TestModelBF16(t *testing.T) {
 			t.Logf("loss: Δ_b = %.3g, the GPU's %.3f of 10·Δ_b apart. Gradients: Δ_b %.3g to %.3g, the largest error %.3f of 10·Δ_b; at least %.4f of a Linear's or an untied head's dW keeps the CPU's bits",
 				lossDelta, math.Abs(loss-cpuLoss)/(testutil.FloorFactor*lossDelta), slices.Min(deltas), slices.Max(deltas), ratio, kept)
 
-			g.ZeroGrad()
-			g.LossGrad(ids, ends[:1])
-			var shares []string
+			byParam, low := oneWindowShares(m, g, linear)
+			var medians []string
 			for i, p := range m.Params() {
 				name, ok := linear[p]
 				if !ok {
 					continue
 				}
-				share := sameShare(p.Grad.Data, cpuOne[i], 1)
-				shares = append(shares, fmt.Sprintf("%.3f", share))
-				if !(share >= 0.5) {
-					t.Errorf("one window, %s: %.4f of the entries of dW have the CPU's bits, want at least half", name, share)
+				median := median(byParam[i])
+				medians = append(medians, fmt.Sprintf("%.3f", median))
+				if !(median >= 0.5) {
+					t.Errorf("one window, %s: the median share of dW with the CPU's bits is %.4f over %d texts, want at least half", name, median, bf16Texts)
 				}
 			}
-			t.Logf("one window: the share of each Linear's dW, and an untied head's, that keeps the CPU's bits, in Params order: %s", strings.Join(shares, ", "))
+			t.Logf("one window: the median share of each Linear's dW, and an untied head's, that keeps the CPU's bits over %d texts, in Params order: %s; the least below half on %d texts",
+				bf16Texts, strings.Join(medians, ", "), low)
 		})
 	}
+}
+
+// median is the median of xs, the mean of the two middles of an even number,
+// in a sorted copy.
+func median(xs []float64) float64 {
+	ys := slices.Sorted(slices.Values(xs))
+	n := len(ys)
+	return (ys[(n-1)/2] + ys[n/2]) / 2
+}
+
+// bf16Texts is the number of texts on which TestModelBF16 reads the bits of
+// a window's gradients.
+const bf16Texts = 20
+
+// oneWindowShares returns, for each parameter of m that linear names, the
+// share of its gradient's entries that the GPU's g gives with the CPU's bits,
+// from one LossGrad of one window of T on each of bf16Texts random texts; and
+// on how many texts the least of those shares lies below half. The CPU's
+// LossGrad runs first on each, over the GPU's buffers, and g's after a
+// ZeroGrad, as D9 asks.
+func oneWindowShares(m *gpt.Model, g *Model, linear map[*nn.Param]string) (byParam map[int][]float64, low int) {
+	c := m.Config
+	byParam = map[int][]float64{}
+	for k := range bf16Texts {
+		ids := testutil.RandomText(tensor.NewRNG(uint64(2+k)), 2*(c.T+1), c.V)
+		m.ZeroGrad()
+		m.LossGrad(ids, []int{c.T})
+		cpu := grads(m)
+		g.ZeroGrad()
+		g.LossGrad(ids, []int{c.T})
+		least := 1.0
+		for i, p := range m.Params() {
+			if _, ok := linear[p]; ok {
+				share := sameShare(p.Grad.Data, cpu[i], 1)
+				byParam[i] = append(byParam[i], share)
+				least = min(least, share)
+			}
+		}
+		if least < 0.5 {
+			low++
+		}
+	}
+	return byParam, low
 }

@@ -67,8 +67,11 @@ type testBuffer struct {
 // newTestBuffer returns a testBuffer of n float32s, zeroed, which t's cleanup
 // releases.
 func newTestBuffer(t testing.TB, c *Context, n int) *testBuffer {
-	m := c.newMirror(n)
-	t.Cleanup(m.buf.Release)
+	m, err := c.newMirror(n)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(m.release)
 	return &testBuffer{m, unsafe.Slice((*uint32)(unsafe.Pointer(&m.host[0])), n)}
 }
 

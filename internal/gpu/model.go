@@ -2,9 +2,12 @@ package gpu
 
 import (
 	"fmt"
+	"hash/maphash"
 	"math"
 	"slices"
+	"testing"
 	"time"
+	"unsafe"
 
 	"tolk/internal/gpt"
 	"tolk/internal/nn"
@@ -20,12 +23,17 @@ import (
 // passes read those very numbers.
 //
 // On a device with memory of its own (D9 of tasks/12b-cuda.md) the host owns
-// the numbers, and every pass uploads the weights before it computes, since
-// AdamW, a resume or a merge may have changed them. The gradients belong to
+// the numbers, and every call of a pass uploads the weights before it
+// computes, since AdamW, a resume or a merge may have changed them; LossesAt,
+// whose batches no other code comes between, uploads them before its first
+// batch alone (step 7: on the T4 the uploads were 55% of GPT-2's val, one a
+// batch). The gradients belong to
 // the device within an accumulation: a training pass adds into its side and
 // downloads the sum, so the host's gradients are always the sum so far, and
 // go up in the first pass alone (gradState). No other code may write one
-// between two passes of an accumulation.
+// after ZeroGrad or between two passes of an accumulation, which the tests
+// hold (checked). The host's sides are page-locked on a card, and a pass
+// that does not fit the device's memory is refused before a run (Reserve).
 //
 // Step 6 gives the passes of an evaluation: Forward, LogitsAt, and the losses
 // of LossAt, LossesAt and Loss, which score the rows of the batches of
@@ -76,6 +84,7 @@ type Model struct {
 	offs           []int  // the offset of each of m.Params() in both mirrors, in float32s, and the total last
 	weights, grads mirror // every W and every Grad, in the order of m.Params()
 	gradState      gradState
+	sum            uint64 // the hash of the host's gradients after ZeroGrad or the last training pass, where checked
 
 	tok, pos, head Mat     // C (V×d), P (T×d), and H (V×d): C itself unless untied; no P with RoPE
 	rope           *rope   // RoPE's table with Config.Pos "rope", else nil
@@ -141,18 +150,22 @@ type rope struct {
 }
 
 // newRope returns the table of rot for positions 0 … n−1 in a new mirror of
-// c's device, uploaded, or the device's error at the upload, and then it keeps
-// no buffer.
+// c's device, uploaded, or the device's error at its mirror or the upload,
+// and then it keeps no buffer.
 func newRope(c *Context, rot *nn.Rotary, n int) (*rope, error) {
 	cos, sin := rot.Table(n)
 	k := len(cos)
-	r := &rope{mirror: c.newMirror(2 * k)}
+	m, err := c.newMirror(2 * k)
+	if err != nil {
+		return nil, err
+	}
+	r := &rope{mirror: m}
 	for i := range k {
 		r.host[i], r.host[k+i] = float32(cos[i]), float32(sin[i])
 	}
 	r.cos, r.sin = Dense(r.buf, 0, n, rot.Dh()/2), Dense(r.buf, k, n, rot.Dh()/2)
 	if err := r.load(c); err != nil {
-		r.buf.Release()
+		r.release()
 		return nil, err
 	}
 	return r, nil
@@ -172,12 +185,18 @@ type block struct {
 // It returns an error, and moves nothing:
 //   - for a dropout above 0: the GPU runs without dropout (D7);
 //   - for parameters too many for one buffer of the device (MaxBuffer);
-//   - for a device that fails to take RoPE's table.
+//   - for weights and gradients that need more of the device's memory than
+//     it has free, naming the need (D9 of tasks/12b-cuda.md);
+//   - for a device that fails to take RoPE's table, or to lock the host's
+//     side of a mirror.
 //
 // With rotary positions it also rounds the CPU's table of their turns to
-// float32, into a mirror of its own (rope). The model holds the device's
-// buffers until Release. A second NewModel of m moves the parameters again,
-// into mirrors of its own, and the first model's passes then panic (D8).
+// float32, into a mirror of its own (rope). On a device whose memory the host
+// does not see, the host's sides of the mirrors are the device's lock,
+// page-locked on a card, which W.Data and Grad.Data then point into. The
+// model holds the device's buffers and the locks until Release. A second
+// NewModel of m moves the parameters again, into mirrors of its own, and the
+// first model's passes then panic (D8).
 func NewModel(c *Context, m *gpt.Model) (*Model, error) {
 	if p := m.Config.Dropout; p > 0 {
 		return nil, fmt.Errorf("gpu: a dropout of %v: the GPU runs without dropout (D7 of tasks/10b-gpu.md)", p)
@@ -191,6 +210,10 @@ func NewModel(c *Context, m *gpt.Model) (*Model, error) {
 	if limit := c.dev.MaxBuffer(); 4*total > limit {
 		return nil, fmt.Errorf("gpu: %d parameters, more than a buffer of the device holds (%d bytes)", total, limit)
 	}
+	if need, free := 2*4*total, c.free(); need > free {
+		return nil, fmt.Errorf("gpu: the weights and gradients of %d parameters need %s of %s, which has %s free (D9 of tasks/12b-cuda.md)",
+			total, megabytes(need), c.Device(), megabytes(free))
+	}
 	var table *rope
 	if m.Pos == nil {
 		var err error
@@ -198,8 +221,21 @@ func NewModel(c *Context, m *gpt.Model) (*Model, error) {
 			return nil, err
 		}
 	}
+	weights, err := c.newMirror(total)
+	var grads mirror
+	if err == nil {
+		if grads, err = c.newMirror(total); err != nil {
+			weights.release()
+		}
+	}
+	if err != nil {
+		if table != nil {
+			table.release()
+		}
+		return nil, err
+	}
 	g := &Model{ctx: c, m: m, offs: offs, rope: table, alpha: float32(1 / math.Sqrt(float64(m.Config.D/m.Config.Heads))),
-		weights: c.newMirror(total), grads: c.newMirror(total), gradState: hostAhead}
+		weights: weights, grads: grads, gradState: hostAhead}
 	w, gr := g.weights.host, g.grads.host
 	at := make(map[*nn.Param]int, len(ps))
 	for i, p := range ps {
@@ -260,21 +296,24 @@ func (g *Model) ZeroGrad() {
 	g.check()
 	clear(g.grads.host)
 	g.gradState = hostZeroed
+	if checked {
+		g.sum = hashBits(g.grads.host)
+	}
 }
 
-// Release gives up the model's buffers of the device. The memory of the
-// weights and gradients stays the gpt.Model's, which keeps computing on it
-// on the CPU (Buffer.Release). A pass after Release panics, and so does a
-// second Release.
+// Release gives up the model's buffers of the device, and the locks of the
+// host's sides. The memory of the weights and gradients stays the
+// gpt.Model's, which keeps computing on it on the CPU (Buffer.Release). A
+// pass after Release panics, and so does a second Release.
 func (g *Model) Release() {
 	if g.weights.buf == nil {
 		panic("gpu: Release of a released model")
 	}
-	g.weights.buf.Release()
-	g.grads.buf.Release()
+	g.weights.release()
+	g.grads.release()
 	g.weights, g.grads = mirror{}, mirror{}
 	if g.rope != nil {
-		g.rope.buf.Release()
+		g.rope.release()
 	}
 	g.arena.release()
 }
@@ -289,7 +328,7 @@ func (g *Model) Forward(ids []uint16, t int) *tensor.Tensor {
 	g.windows("Forward", ids, t)
 	a := g.eval(ids, t, len(ids))
 	var z []float32
-	g.run(func(b *Batch) {
+	g.run(true, func(b *Batch) {
 		b.UploadIDs(a.ids, g.host.ids)
 		g.matmul(b, a.z, g.stream(b, a, t), false, g.head, true, 1, 0)
 		z = b.results(a.z, &g.host.z)
@@ -309,7 +348,7 @@ func (g *Model) LogitsAt(ids []uint16, t int, rows []int) *tensor.Tensor {
 	below("LogitsAt", "row", rows, len(ids))
 	a := g.eval(ids, t, len(rows))
 	var z []float32
-	g.run(func(b *Batch) {
+	g.run(true, func(b *Batch) {
 		g.rows(b, a, t, rows, nil)
 		z = b.results(a.z, &g.host.z)
 	})
@@ -335,12 +374,19 @@ func (g *Model) LossAt(ids []uint16, pos []int, s int) float64 {
 // of gpt.Config.Batches forward, the rows they score through the head, and
 // each row's loss by the cross-entropy kernel, in float32 (step 5). No
 // positions give none. Panics as LossAt does, but for an empty pos.
+//
+// The weights go up before the first batch alone (D9 of tasks/12b-cuda.md,
+// step 7): between two batches of one call only this loop and gpt's iterator
+// run, and neither writes a weight, nor does a pass of evaluation on the
+// device, so every batch reads the weights of the call's start.
 func (g *Model) LossesAt(ids []uint16, pos []int, s int) []float64 {
 	losses := make([]float64, 0, len(pos))
+	first := true
 	for b := range g.m.Config.Batches(&g.batch, ids, pos, s) {
-		for _, l := range g.losses(b) {
+		for _, l := range g.losses(b, first) {
 			losses = append(losses, float64(l))
 		}
+		first = false
 	}
 	return losses
 }
@@ -447,7 +493,7 @@ func (g *Model) LossPadded(p gpt.Padded) (mean, weight float64) {
 			g.rowWeights = append(g.rowWeights, w)
 		}
 	}
-	return weighted(g.losses(b), g.rowWeights, weight), weight
+	return weighted(g.losses(b, true), g.rowWeights, weight), weight
 }
 
 // train runs the training pass a of the windows of t ids staged for a.ids,
@@ -459,11 +505,14 @@ func (g *Model) LossPadded(p gpt.Padded) (mean, weight float64) {
 func (g *Model) train(a acts, t int, w []float32, total float64, grad bool) float64 {
 	state := g.gradState
 	if grad {
+		if checked && state != hostAhead && hashBits(g.grads.host) != g.sum {
+			panic("gpu: a gradient written on the host since the last training pass or ZeroGrad, which the device's sum would not see (D9 of tasks/12b-cuda.md)")
+		}
 		g.order(a.ids.Cols, t, w, total)
 		g.gradState = hostAhead // until the sum is down, should the pass panic
 	}
 	var losses []float32
-	g.run(func(b *Batch) {
+	g.run(true, func(b *Batch) {
 		b.UploadIDs(a.ids, g.host.ids)
 		b.UploadIDs(a.targets, g.host.targets)
 		if grad {
@@ -491,8 +540,31 @@ func (g *Model) train(a acts, t int, w []float32, total float64, grad bool) floa
 	})
 	if grad {
 		g.gradState = inStep
+		if checked {
+			g.sum = hashBits(g.grads.host)
+		}
 	}
 	return weighted(losses, w, total)
+}
+
+// checked is whether the model holds D9's rule of tasks/12b-cuda.md: no code
+// writes a gradient on the host between ZeroGrad and a training pass, or
+// between two passes of an accumulation, since the device's sum would not see
+// it. A training pass then panics unless the host's gradients have the bits
+// that ZeroGrad or the last training pass left (gradState). It holds in every
+// test binary, on every device, so that code that breaks the rule fails on the
+// Mac before it trains on a stale sum on a card, and in no program: each
+// check hashes the gradients (hashBits), twice a training pass and once a
+// ZeroGrad, about 43 ms at GPT-2's 498 MB on the M3, which the tests that time
+// a step turn off.
+var checked = testing.Testing()
+
+// gradSeed is the seed of hashBits, the process's own.
+var gradSeed = maphash.MakeSeed()
+
+// hashBits is a hash of the bits of xs.
+func hashBits(xs []float32) uint64 {
+	return maphash.Bytes(gradSeed, unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(xs))), 4*len(xs)))
 }
 
 // order stages what the backward pass of a training pass of n rows, in
@@ -541,13 +613,14 @@ func weighted(losses, w []float32, total float64) float64 {
 
 // losses runs the windows of the batch b forward and returns the loss of
 // each row it scores, in the order of its rows, the model's own until its
-// next pass. Panics for a window or a target outside [0, V).
-func (g *Model) losses(b *gpt.Batch) []float32 {
+// next pass; the weights go up first if up (run). Panics for a window or a
+// target outside [0, V).
+func (g *Model) losses(b *gpt.Batch, up bool) []float32 {
 	g.windows("evaluation", b.IDs, b.T)
 	below("evaluation", "target", b.Targets, g.m.Config.V)
 	a := g.eval(b.IDs, b.T, len(b.Rows))
 	var losses []float32
-	g.run(func(bt *Batch) {
+	g.run(up, func(bt *Batch) {
 		g.rows(bt, a, b.T, b.Rows, b.Targets)
 		losses = bt.results(a.loss, &g.host.loss)
 	})
@@ -563,14 +636,15 @@ func mean[F float32 | float64](xs []F) float64 {
 	return sum / float64(len(xs))
 }
 
-// run records a pass into one batch, the upload of the weights and then
-// record, and runs it (D9), keeping what it took in g.last. A
+// run records a pass into one batch, the upload of the weights if up and
+// then record, and runs it (D9), keeping what it took in g.last. Only a
+// batch of LossesAt after its first passes up = false. A
 // failed batch, which no kernel of the package makes, panics with the
 // device's error. If record panics, the batch still ends, running what it
 // recorded, so that the goroutine's thread and pool are left as Begin found
 // them. Under a profile's g.only the batch records only the dispatches it
 // keeps (Batch.Only).
-func (g *Model) run(record func(b *Batch)) {
+func (g *Model) run(up bool, record func(b *Batch)) {
 	start := time.Now()
 	b := g.ctx.Begin()
 	b.Only(g.only)
@@ -580,7 +654,9 @@ func (g *Model) run(record func(b *Batch)) {
 			b.End()
 		}
 	}()
-	g.weights.up(b)
+	if up {
+		g.weights.up(b)
+	}
 	record(b)
 	ended = true
 	recorded := time.Now()

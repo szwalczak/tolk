@@ -18,15 +18,19 @@ import (
 // the seam is tested on it, on any machine: which copies a pass makes, and
 // what becomes of a device's faults.
 type fakeDevice struct {
-	maxBuffer      int
-	width, threads int    // of every pipeline
-	noKernels      error  // kernels' error, if any
-	noPipeline     string // the kernel that the library lacks, if any
-	fails          error  // the error of every batch, if any
+	maxBuffer, workingSet int
+	width, threads        int    // of every pipeline
+	noKernels             error  // kernels' error, if any
+	noPipeline            string // the kernel that the library lacks, if any
+	fails                 error  // the error of every batch, if any
+	failLock              int    // the lock that fails, counted from 1; 0: none
 
 	copies     []string       // each copy of its batches: "up", "zero" or "down", and its float32s
 	dispatches []fakeDispatch // each dispatch of its batches
 	held       int            // the buffers and libraries made and not released
+	allocated  int            // the bytes of its buffers not released
+	locks      int            // the locks asked for
+	locked     int            // the locks not released
 }
 
 // fakeDispatch is a dispatch as the device sees it.
@@ -36,17 +40,29 @@ type fakeDispatch struct {
 	args            []argument
 }
 
-func newFake() *fakeDevice { return &fakeDevice{maxBuffer: 1 << 30, width: 32, threads: 1024} }
+func newFake() *fakeDevice {
+	return &fakeDevice{maxBuffer: 1 << 30, workingSet: 1 << 31, width: 32, threads: 1024}
+}
 
 func (d *fakeDevice) Name() string       { return "fake" }
 func (d *fakeDevice) MaxBuffer() int     { return d.maxBuffer }
-func (d *fakeDevice) MaxWorkingSet() int { return d.maxBuffer }
-func (d *fakeDevice) Allocated() int     { return 0 }
+func (d *fakeDevice) MaxWorkingSet() int { return d.workingSet }
+func (d *fakeDevice) Allocated() int     { return d.allocated }
 func (d *fakeDevice) begin() work        { return fakeWork{d} }
 
 func (d *fakeDevice) newMemory(bytes int) memory {
 	d.held++
+	d.allocated += bytes
 	return fakeMemory{d, bytes}
+}
+
+// lock is Go's memory, held until its release, or failLock's error.
+func (d *fakeDevice) lock(n int) ([]float32, func(), error) {
+	if d.locks++; d.locks == d.failLock {
+		return nil, nil, errors.New("unlockable")
+	}
+	d.locked++
+	return make([]float32, n), func() { d.locked-- }, nil
 }
 
 func (d *fakeDevice) kernels() (library, tile, error) {
@@ -64,7 +80,10 @@ type fakeMemory struct {
 
 func (m fakeMemory) Len() int        { return m.bytes }
 func (m fakeMemory) view() []float32 { return nil }
-func (m fakeMemory) Release()        { m.d.held-- }
+func (m fakeMemory) Release() {
+	m.d.held--
+	m.d.allocated -= m.bytes
+}
 
 type fakeLibrary struct{ d *fakeDevice }
 
@@ -152,10 +171,13 @@ func ropeModel(t *testing.T) modelShape {
 	return modelShapes[i]
 }
 
-// TestNewModelErrors: a NewModel that fails, for more parameters than a
-// buffer holds or for a device that does not take RoPE's table, moves no
-// parameter and keeps no buffer; at the buffer's very size it makes the
-// model, whose Release gives up every buffer.
+// TestNewModelErrors: a NewModel that fails moves no parameter and keeps no
+// buffer and no lock: for more parameters than a buffer holds; for weights
+// and gradients past the device's free memory, naming their need; for a
+// device that does not take RoPE's table; and for a lock of the host's side
+// that fails, the table's, the weights' or the gradients'. At the buffer's
+// very size, and at the very memory of the two mirrors, it makes the model,
+// whose Release gives up every buffer and lock.
 func TestNewModelErrors(t *testing.T) {
 	m := ropeModel(t).model()
 	n := 0
@@ -167,8 +189,13 @@ func TestNewModelErrors(t *testing.T) {
 		fault      func(d *fakeDevice)
 	}{
 		{"past a buffer", "more than a buffer of the device holds", func(d *fakeDevice) { d.maxBuffer = 4*n - 1 }},
+		{"past the free memory", "need " + megabytes(8*n) + " of fake", func(d *fakeDevice) { d.workingSet = 8*n - 1 }},
 		{"no table", "lost", func(d *fakeDevice) { d.fails = errors.New("lost") }},
+		{"no lock of the table", "unlockable", func(d *fakeDevice) { d.failLock = 1 }},
+		{"no lock of the weights", "unlockable", func(d *fakeDevice) { d.failLock = 2 }},
+		{"no lock of the gradients", "unlockable", func(d *fakeDevice) { d.failLock = 3 }},
 		{"a full buffer", "", func(d *fakeDevice) { d.maxBuffer = 4 * n }},
+		{"the very memory of the mirrors", "", func(d *fakeDevice) { d.workingSet = 8 * n }},
 	} {
 		d := newFake()
 		c := fakeContext(t, d)
@@ -185,16 +212,70 @@ func TestNewModelErrors(t *testing.T) {
 		} else if &m.Params()[0].W.Data[0] != w {
 			t.Errorf("%s: the parameters moved", tt.name)
 		}
-		if d.held != 0 {
-			t.Errorf("%s: %d buffers not released", tt.name, d.held)
+		if d.held != 0 || d.locked != 0 {
+			t.Errorf("%s: %d buffers and %d locks not released", tt.name, d.held, d.locked)
 		}
 	}
 }
 
+// TestReserve: Reserve grows the arena to the larger of a training pass of n
+// rows in windows of t and an evaluation's batch, EvalWindows(T) windows of
+// T, which then serves both kinds of pass with no buffer more, and Held
+// counts it with the mirrors and RoPE's table. A second Reserve that fits is
+// none. Past the device's free memory it returns an error that names the
+// need and the free bytes, and keeps the arena it had; the old arena's bytes
+// count as free, since it goes before the new one comes. It panics for rows
+// that are no whole windows, and for a window past T.
+func TestReserve(t *testing.T) {
+	s := ropeModel(t)
+	c := s.c
+	d := newFake()
+	g := gpuModel(t, fakeContext(t, d), s.model())
+	_, train := g.layout(nil, 3*c.T, c.T, 3*c.T, true)
+	e := c.EvalWindows(c.T) * c.T
+	_, eval := g.layout(nil, e, c.T, e, false)
+	mirrors := g.weights.buf.Len() + g.grads.buf.Len() + g.rope.buf.Len()
+	if h := g.Held(); h != mirrors {
+		t.Errorf("Held is %d before any pass, want the mirrors' %d", h, mirrors)
+	}
+	if err := g.Reserve(3*c.T, c.T); err != nil {
+		t.Fatal(err)
+	}
+	buf, want := g.arena.buf, 4*max(train, eval)
+	if buf.Len() != want || g.Held() != mirrors+want {
+		t.Errorf("Reserve made an arena of %d bytes, Held %d; want %d and %d", buf.Len(), g.Held(), want, mirrors+want)
+	}
+	ids, es := ends(2, c, 3)
+	g.LossGrad(ids, es)
+	g.Loss(ids, testutil.Span(1, len(ids)))
+	if err := g.Reserve(c.T, c.T); err != nil || g.arena.buf != buf {
+		t.Errorf("passes and a Reserve that fit made another arena, or %v", err)
+	}
+
+	n := 64 * c.T
+	_, big := g.layout(nil, n, c.T, n, true)
+	d.workingSet = d.allocated - buf.Len() + 4*big - 1
+	err := g.Reserve(n, c.T)
+	if err == nil || !strings.Contains(err.Error(), "need "+megabytes(4*big)) || !strings.Contains(err.Error(), megabytes(4*big-1)+" free") {
+		t.Errorf("Reserve past the free memory: %v, want an error that names the need %s and %s free", err, megabytes(4*big), megabytes(4*big-1))
+	}
+	if g.arena.buf != buf {
+		t.Error("a Reserve that failed changed the arena")
+	}
+	d.workingSet++
+	if err := g.Reserve(n, c.T); err != nil || g.arena.bytes() != 4*big {
+		t.Errorf("Reserve at the very free memory: %v, an arena of %d bytes, want %d", err, g.arena.bytes(), 4*big)
+	}
+	testutil.MustPanicWith(t, "rows that are no whole windows", "gpu: Reserve of", func() { g.Reserve(c.T+1, c.T) })
+	testutil.MustPanicWith(t, "a window past T", "gpu: Reserve of", func() { g.Reserve(c.T+1, c.T+1) })
+	testutil.MustPanicWith(t, "no rows", "gpu: Reserve of", func() { g.Reserve(0, c.T) })
+}
+
 // TestPassCopies: what each pass copies where the host does not see the
 // device's memory, derivation 6's table (tasks/12b-cuda.md), in float32s for N
-// parameters, n rows, k rows scored and a vocabulary of V: every pass the
-// weights up, N; a training pass its ids, targets, coefficients and orders,
+// parameters, n rows, k rows scored and a vocabulary of V: every call of a
+// pass the weights up, N, and LossesAt before its first batch alone (step 7);
+// a training pass its ids, targets, coefficients and orders,
 // 1 + 1 + 1 + 2 + 2 a row, or two fewer with RoPE, and down the gradients, N,
 // and the n losses. The gradients go up before the first training pass and
 // after one that failed, are cleared on the device after ZeroGrad, and stay
@@ -245,6 +326,24 @@ func TestPassCopies(t *testing.T) {
 				func() { g.LogitsAt(windows, s.t, []int{n - 1}) })
 			copies("LossesAt", []string{num("up", N), num("up", s.c.T), num("up", 1), num("up", 1), num("down", 1)},
 				func() { g.LossesAt(ids, []int{1}, 1) })
+			// Every position of a longer text at the stride 1: a window a
+			// position past the first, more than one batch of them.
+			text := testutil.RandomText(tensor.NewRNG(3), 3*s.c.EvalWindows(s.c.T), s.c.V)
+			pos := make([]int, len(text)-1)
+			for i := range pos {
+				pos[i] = i + 1
+			}
+			var batches []string
+			var bt gpt.Batch
+			for b := range s.c.Batches(&bt, text, pos, 1) {
+				batches = append(batches, num("up", len(b.IDs)), num("up", len(b.Rows)), num("up", len(b.Targets)), num("down", len(b.Rows)))
+			}
+			if len(batches) < 2*4 {
+				t.Fatalf("%d positions at the stride 1 make %d batches, want at least 2", len(pos), len(batches)/4)
+			}
+			many := slices.Concat([]string{num("up", N)}, batches)
+			copies("LossesAt of several batches", many, func() { g.LossesAt(text, pos, 1) })
+			copies("the next LossesAt", many, func() { g.LossesAt(text, pos, 1) })
 			n = s.b * s.c.T
 			copies("the training pass after ZeroGrad", training(num("zero", N)), train)
 
@@ -296,7 +395,7 @@ func repeat(m Mat, n, s int) Mat {
 // TestArenaGrows: the arena's buffer serves every pass that fits in it, one
 // of its very size too, and a larger pass takes its place with a larger one,
 // so that the model holds three buffers: the weights, the gradients and the
-// arena.
+// arena, and the locks of the two mirrors' host sides.
 func TestArenaGrows(t *testing.T) {
 	s := modelShapes[0]
 	d := newFake()
@@ -316,8 +415,8 @@ func TestArenaGrows(t *testing.T) {
 	if three := forward(3); three == two || three.Len() <= two.Len() {
 		t.Error("a larger pass did not make a larger buffer")
 	}
-	if d.held != 3 {
-		t.Errorf("the model holds %d buffers, want 3", d.held)
+	if d.held != 3 || d.locked != 2 {
+		t.Errorf("the model holds %d buffers and %d locks, want 3 and 2", d.held, d.locked)
 	}
 }
 

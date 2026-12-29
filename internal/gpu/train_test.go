@@ -44,6 +44,15 @@ func rowLosses(m *gpt.Model, ids []uint16, ends []int) []float64 {
 	return ce.AppendLosses(nil, m.Forward(x, t), y)
 }
 
+// unchecked turns D9's check (checked) off until tb ends: for a test that
+// times training passes, whose hashes the check would add, or one that sets
+// a gradient by hand to stand for a fault of the copies.
+func unchecked(tb testing.TB) {
+	was := checked
+	checked = false
+	tb.Cleanup(func() { checked = was })
+}
+
 // grads returns a copy of the gradient of every parameter of m.
 func grads(m *gpt.Model) [][]float32 {
 	var gs [][]float32
@@ -182,6 +191,44 @@ func TestModelGrad(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestModelGradRule: D9's check of tasks/12b-cuda.md (checked) holds the
+// rule of the gradients' mirror on the device: a gradient written on the
+// host between two training passes of an accumulation, or after ZeroGrad,
+// makes the next training pass panic before the device sees it, since the
+// device's sum would not see the write. A write before the first pass,
+// whose gradients go up, passes, and so do evaluations between the passes,
+// a loss of the gradient check's, which adds nothing, and ZeroGrad after a
+// write. The checks are on in every test binary.
+func TestModelGradRule(t *testing.T) {
+	if !checked {
+		t.Fatal("D9's check is off in a test binary")
+	}
+	ctx := testContext(t)
+	s := modelShapes[0]
+	m, g := newModel(t, ctx, s.c)
+	ids, es := ends(2, s.c, s.b)
+	write := func() { m.Params()[1].Grad.Data[0]++ }
+	train := func() { g.LossGrad(ids, es) }
+	const rule = "gpu: a gradient written on the host since the last training pass or ZeroGrad"
+
+	write()
+	train()
+	train()
+	g.Loss(ids, testutil.Span(1, len(ids)))
+	g.Forward(ids[:s.c.T], s.c.T)
+	g.lossGrad(ids, es, false)
+	train()
+	write()
+	testutil.MustPanicWith(t, "a write between two passes", rule, train)
+	g.ZeroGrad()
+	train()
+	g.ZeroGrad()
+	write()
+	testutil.MustPanicWith(t, "a write after ZeroGrad", rule, train)
+	g.ZeroGrad()
+	train()
 }
 
 // TestModelGradCheck: gpt's gradient check (derivation 11 of

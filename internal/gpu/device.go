@@ -28,6 +28,13 @@ type device interface {
 	newMemory(bytes int) memory      // zeroed; panics for a size it does not make
 	kernels() (library, tile, error) // the package's kernels, and the tile of the tiled product
 	begin() work                     // a batch's work, on one goroutine until its end
+
+	// lock returns n ≥ 1 zeros of Go's memory for the host's side of a
+	// mirror whose device's side the host does not see, and the function
+	// that gives them up, after which they stay Go's: page-locked where the
+	// device copies such memory faster (D9 of tasks/12b-cuda.md), plain
+	// elsewhere. An error is the device's.
+	lock(n int) ([]float32, func(), error)
 }
 
 // memory is a buffer of a device.
@@ -76,6 +83,13 @@ func (c *Context) NewBuffer(bytes int) *Buffer {
 	return &Buffer{c.dev.newMemory(bytes)}
 }
 
+// free is the bytes of the device's memory that new buffers may take: its
+// working set less what it holds; on a card, what is free of it.
+func (c *Context) free() int { return c.dev.MaxWorkingSet() - c.dev.Allocated() }
+
+// megabytes is n bytes in MB, for a message.
+func megabytes(n int) string { return fmt.Sprintf("%.1f MB", float64(n)/1e6) }
+
 // Len is the buffer's length in bytes: NewBuffer's.
 func (b *Buffer) Len() int { return b.mem.Len() }
 
@@ -85,21 +99,39 @@ func (b *Buffer) Release() { b.mem.Release() }
 
 // mirror is the host's float32s and their place on the device (D9 of
 // tasks/12b-cuda.md): one memory where the two share it, on which its copies
-// do nothing, and otherwise two, which only a batch's copies make equal.
+// do nothing, and otherwise two, which only a batch's copies make equal; the
+// host's then from the device's lock, page-locked on a card.
 type mirror struct {
-	host []float32
-	buf  *Buffer
-	one  bool // the host's side is the device's memory
+	host   []float32
+	buf    *Buffer
+	one    bool   // the host's side is the device's memory
+	unlock func() // gives up the host's side where it is apart, else nil
 }
 
-// newMirror returns a mirror of n ≥ 1 zeros on each side.
-func (c *Context) newMirror(n int) mirror {
+// newMirror returns a mirror of n ≥ 1 zeros on each side, or the device's
+// error at locking the host's side, and then it holds nothing.
+func (c *Context) newMirror(n int) (mirror, error) {
 	m := mirror{buf: c.NewBuffer(4 * n)}
-	m.host = m.buf.mem.view()
-	if m.one = m.host != nil; !m.one {
-		m.host = make([]float32, n)
+	if m.host = m.buf.mem.view(); m.host != nil {
+		m.one = true
+		return m, nil
 	}
-	return m
+	host, unlock, err := c.dev.lock(n)
+	if err != nil {
+		m.buf.Release()
+		return mirror{}, err
+	}
+	m.host, m.unlock = host, unlock
+	return m, nil
+}
+
+// release gives up both sides: the device's memory, and the host's lock.
+// The host's numbers stay valid, as Go's memory.
+func (m mirror) release() {
+	m.buf.Release()
+	if m.unlock != nil {
+		m.unlock()
+	}
 }
 
 // all is the mirror's numbers as one row.

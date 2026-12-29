@@ -180,6 +180,29 @@ func gpuModel(t *testing.T, ctx *Context, m *gpt.Model) *Model {
 	return g
 }
 
+// TestModelFloors logs derivation 6's floors of the small models on this
+// machine's CPU alone, with no GPU, so that a machine's run records them
+// before any pass of its GPU (step 7 of tasks/12b-cuda.md): for each of
+// modelShapes, Δ of Forward's logits, of LossesAt's losses at the stride 1,
+// and the least and largest Δ of LossGrad's gradients, a parameter's each,
+// as TestModelLogits, TestModelLoss and TestModelGrad measure them first. A
+// CPU of another architecture rounds otherwise (D4 there), so its floors may
+// differ in their last digits.
+func TestModelFloors(t *testing.T) {
+	testutil.Experiment(t)
+	for _, s := range modelShapes {
+		m := s.model()
+		ids := testutil.RandomText(tensor.NewRNG(2), s.b*s.t, s.c.V)
+		_, z := floor(m, func() []float32 { return m.Forward(ids, s.t).Data })
+		text := testutil.RandomText(tensor.NewRNG(2), 5*s.c.T+3, s.c.V)
+		_, loss := floor(m, func() []float64 { return m.LossesAt(text, testutil.Span(1, len(text)), 1) })
+		tids, es := ends(2, s.c, s.b)
+		_, grads := gradFloor(m, tids, es)
+		t.Logf("%-52s Δ of the logits %.3g, of the losses %.3g, of the gradients %.3g to %.3g",
+			s.name(s.t), z, loss, slices.Min(grads), slices.Max(grads))
+	}
+}
+
 // TestModelLogits: on each small model (randomModel), the GPU's logits by
 // Forward lie within 10·Δ of the CPU's, Δ their floor, measured on the CPU
 // first (derivation 6). The CPU's Forward gives the bits it gave before
@@ -239,7 +262,10 @@ func TestModelLogits(t *testing.T) {
 // the roundings of the GPU's float32 losses need not (step 6's Results). So
 // the mean, by LossAt, lies within 10·Δ too, and it is the mean of
 // LossesAt's, to the bit, as Loss is LossAt at the log's stride. Two runs
-// give the same bits. It logs Δ and the largest ratio of an error to 10·Δ.
+// give the same bits. Weights changed on the host after a call are what the
+// next call's batches read, all of them, at the stride 1 (D9 of
+// tasks/12b-cuda.md: one upload a call). It logs Δ and the largest ratio of
+// an error to 10·Δ.
 func TestModelLoss(t *testing.T) {
 	ctx := testContext(t)
 	for _, s := range modelShapes {
@@ -294,6 +320,19 @@ func TestModelLoss(t *testing.T) {
 			if got := g.LossesAt(text, nil, 1); len(got) != 0 {
 				t.Errorf("LossesAt of no positions: %v", got)
 			}
+
+			// Weights changed on the host between two calls reach every
+			// batch of the next, which uploads them before its first alone:
+			// each reversed, so of the same sizes, and of the same floor's.
+			for _, p := range m.Params() {
+				slices.Reverse(p.W.Data)
+			}
+			cpu, delta := floor(m, func() []float64 { return m.LossesAt(text, pos, 1) })
+			for k, l := range g.LossesAt(text, pos, 1) {
+				if err := math.Abs(l - cpu[k]); !(err <= testutil.FloorFactor*delta) {
+					t.Fatalf("the weights reversed, position %d: the GPU's %.9f, the CPU's %.9f, past 10·Δ = %.3g", pos[k], l, cpu[k], testutil.FloorFactor*delta)
+				}
+			}
 		})
 	}
 }
@@ -332,6 +371,32 @@ func TestModelCausality(t *testing.T) {
 			sameFloats(t, fmt.Sprintf("a window of %d alone and padded to %d", len(short), s.c.T), g.Forward(padded, s.c.T).Data[:len(alone)], alone)
 		})
 	}
+}
+
+// TestModelReserve: on the device, Reserve refuses the passes of a run past
+// its memory, 2²⁴ rows of the first small model, about 120 GB, with an error
+// that names the need (D9 of tasks/12b-cuda.md), and makes no arena for them.
+// It makes room for a run's passes that fit, which then run in it.
+func TestModelReserve(t *testing.T) {
+	ctx := testContext(t)
+	s := modelShapes[0]
+	_, g := newModel(t, ctx, s.c)
+	if err := g.Reserve(1<<24, s.c.T); err == nil || !strings.Contains(err.Error(), "need ") {
+		t.Errorf("Reserve of 2²⁴ rows: %v, want an error that names the need", err)
+	}
+	if g.arena.buf != nil {
+		t.Error("a Reserve that failed made an arena")
+	}
+	if err := g.Reserve(s.b*s.c.T, s.c.T); err != nil {
+		t.Fatal(err)
+	}
+	buf := g.arena.buf
+	ids, es := ends(2, s.c, s.b)
+	g.LossGrad(ids, es)
+	if g.arena.buf != buf {
+		t.Error("a pass that Reserve made room for made another arena")
+	}
+	t.Logf("%s: the passes of %d rows hold %s with the mirrors", g.Device(), s.b*s.c.T, megabytes(g.Held()))
 }
 
 // TestModelChecks: NewModel refuses a dropout above 0, naming D7; and it
@@ -487,7 +552,7 @@ func TestModelChecks(t *testing.T) {
 	x := buf.all()
 	copy(buf.host, []float32{1, 2, 3, 4})
 	testutil.MustPanicWith(t, "a panic while a pass records", "recording", func() {
-		g.run(func(b *Batch) {
+		g.run(true, func(b *Batch) {
 			buf.up(b)
 			ctx.Add(b, x, x, x)
 			buf.down(b)

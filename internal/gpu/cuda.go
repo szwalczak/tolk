@@ -58,6 +58,19 @@ func (d cudaDevice) newMemory(bytes int) memory {
 	return cudaMemory{b}
 }
 
+// lock page-locks the host's side of a mirror (D9 of tasks/12b-cuda.md),
+// which the card then copies by DMA without a staging copy: step 4 measured
+// 6.3 to 6.6 GB/s for copies of page-locked memory at 512 MiB, against 4.0
+// to 4.8 for pageable, so GPT-2's 498 MB of weights go up in about 80 ms,
+// not 104 to 125.
+func (d cudaDevice) lock(n int) ([]float32, func(), error) {
+	l, err := d.Lock(4 * n)
+	if err != nil {
+		return nil, nil, err
+	}
+	return l.Floats(), l.Unlock, nil
+}
+
 func (d cudaDevice) kernels() (library, tile, error) {
 	lib, err := d.compile(cudaSource(theCUDATile))
 	if err != nil {

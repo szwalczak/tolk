@@ -376,9 +376,11 @@ func TestModelApartPanic(t *testing.T) {
 // copies gives other numbers, so a copy that the model forgets fails the
 // tests there (D8 of tasks/12b-cuda.md): the upload of the weights, of the
 // gradients, their clearing, and their download. A mirror that says it is one
-// memory copies nothing, which is how each is left out.
+// memory copies nothing, which is how each is left out. D9's check is off
+// (unchecked): it would see the gradients that the cases set by hand first.
 func TestApartHasTeeth(t *testing.T) {
 	c := apartContext(t)
+	unchecked(t)
 	s := modelShapes[0]
 	ids, es := ends(2, s.c, s.b)
 	windows := testutil.RandomText(tensor.NewRNG(2), s.b*s.t, s.c.V)
