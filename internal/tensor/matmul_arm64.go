@@ -2,8 +2,6 @@
 
 package tensor
 
-import "fmt"
-
 // The NEON kernel (D18 and derivation 10 of tasks/08-tinystories.md): the
 // products of an arm64 machine, four lanes of float32 at a time. The build tag
 // purego leaves it out, and the Go kernel runs instead (matmul_generic.go).
@@ -19,6 +17,14 @@ func matmulFastCols(c, a, b []float32, m, k, n, ldb, j0, j1 int) {
 	matmulNEONCols(c, a, b, m, k, n, ldb, j0, j1)
 }
 
+// fastFused reports whether matmulFast fuses each step by an instruction of
+// its own (MatMulFused): NEON's FMLA, always.
+func fastFused() bool { return true }
+
+// fastRows is the height of matmulParallelBy's blocks of rows: parallelRows,
+// since NEON reads B in place, and every 4 rows read all of B's tile anyway.
+func fastRows() int { return parallelRows }
+
 // matmulNEON computes C = A·B like matmulNaive (same buffers and overlap rule)
 // in three parts: neonBlocks for the 4×16 blocks of C, neonRows for the 1×16
 // blocks of the rows left over (m mod 4: all of a product of one row, step 7 of
@@ -28,9 +34,7 @@ func matmulFastCols(c, a, b []float32, m, k, n, ldb, j0, j1 int) {
 // result is matmulBlocked's to the bit (derivation 10).
 //
 // The assembly has no bounds checks, so matmulNEONCols checks the lengths
-// that matmulNaive only states: len(a) = m·k, len(b) = span(k, n, ldb) and
-// len(c) = m·n, or at least those. A mistake then panics, as a Go kernel's
-// would, and does not write into memory that is not c's.
+// first (checkAsm).
 func matmulNEON(c, a, b []float32, m, k, n, ldb int) { matmulNEONCols(c, a, b, m, k, n, ldb, 0, n) }
 
 // matmulNEONCols is matmulNEON on the columns [j0, j1) of C, whose rows are
@@ -41,13 +45,7 @@ func matmulNEON(c, a, b []float32, m, k, n, ldb int) { matmulNEONCols(c, a, b, m
 // there is no row of B to start at column j0, and matmulBlockedCols writes the
 // zeros. Panics unless the lengths are matmulNEON's and 0 ≤ j0 ≤ j1 ≤ n.
 func matmulNEONCols(c, a, b []float32, m, k, n, ldb, j0, j1 int) {
-	if len(a) < m*k || len(b) < span(k, n, ldb) || len(c) < m*n {
-		panic(fmt.Sprintf("tensor: buffers of %d, %d and %d elements for a product %d×%d×%d, B's rows %d apart",
-			len(a), len(b), len(c), m, k, n, ldb))
-	}
-	if j0 < 0 || j0 > j1 || j1 > n {
-		panic(fmt.Sprintf("tensor: the columns [%d, %d) of a product of %d", j0, j1, n))
-	}
+	checkAsm(c, a, b, m, k, n, ldb, j0, j1)
 	w := 0 // the columns from j0 that the assembly computes
 	if m > 0 && k > 0 {
 		w = (j1 - j0) / 16 * 16
@@ -102,13 +100,3 @@ func neonBlocks(c, a, b []float32, panels, blocks, k, n, ldb int)
 //
 //go:noescape
 func neonRows(c, a, b []float32, rows, blocks, k, n, ldb int)
-
-// span returns how many elements a matrix of rows×cols, whose rows are ld
-// apart, takes from its first to its last, (rows−1)·ld + cols: a buffer's least
-// length for it. 0 if the matrix is empty.
-func span(rows, cols, ld int) int {
-	if rows == 0 || cols == 0 {
-		return 0
-	}
-	return (rows-1)*ld + cols
-}

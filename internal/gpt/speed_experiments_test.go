@@ -197,7 +197,9 @@ func TestAmdahl(t *testing.T) {
 // tasks/09-inference.md the rows left over in blocks of 16 columns (neonRows),
 // so a window of one row runs on neonRows; the Go kernel has the columns left
 // over, and before step 7 it had the rows left over too (matmulIKJBlock, in
-// matmulBlockedCols). The softmaxes are attention's, over the
+// matmulBlockedCols). On amd64 AVX2's kernel (step 3 of tasks/12b-cuda.md) has
+// the same two parts, avxBlocks with the strips of B it packs and the columns
+// left over (packStrip, avxCols), and avxRows. The softmaxes are attention's, over the
 // window, and the sampler's, over V: nn.Sampler's since step 3 of
 // tasks/09-inference.md, and nn.Softmax's before. GELU is a tanh per entry of
 // Fc₁'s output. The pages are the heap's: the runtime takes back from the OS,
@@ -217,8 +219,9 @@ func TestAmdahl(t *testing.T) {
 // profile (logParts): a function of a part was renamed, or a new one runs.
 var sampleParts = []part{
 	{"transposes (Hᵀ, Kᵀ)", []string{"tolk/internal/tensor.TransposeInto"}},
-	{"products, NEON", []string{"tolk/internal/tensor.neonBlocks"}},
-	{"products, NEON of one row", []string{"tolk/internal/tensor.neonRows"}},
+	{"products, assembly", []string{"tolk/internal/tensor.neonBlocks", "tolk/internal/tensor.avxBlocks",
+		"tolk/internal/tensor.packStrip", "tolk/internal/tensor.avxCols"}},
+	{"products of one row, assembly", []string{"tolk/internal/tensor.neonRows", "tolk/internal/tensor.avxRows"}},
 	{"products, Go kernel", []string{"tolk/internal/tensor.matmulIKJBlock", "tolk/internal/tensor.matmulBlockedCols"}},
 	{"softmaxes", []string{"tolk/internal/nn.expShifted", "tolk/internal/nn.causalSoftmax", "tolk/internal/nn.(*Sampler).probs", "math.archExp", "math.Exp"}},
 	{"GELU", []string{"math.tanh", "tolk/internal/nn.(*GELU).Forward.func1"}},

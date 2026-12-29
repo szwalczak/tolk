@@ -151,13 +151,19 @@ func generateAllocatesNoTensor(t *testing.T, c Config) {
 }
 
 // keptBy returns the bytes that f leaves on the heap: what is live after it less
-// what was live before, each counted after a collection. The heap is the
-// process's, so a test that calls it must not run in parallel with others.
+// what was live before, each counted after two collections. A sync.Pool keeps
+// what it holds through one collection and drops it at the next, so after two
+// it holds nothing: the AVX2 kernel's copies of B's strips (step 3 of
+// tasks/12b-cuda.md), which one collection left to count in some measurements
+// and not in others. The heap is the process's, so a test that calls it must
+// not run in parallel with others.
 func keptBy(f func()) int64 {
 	var before, after runtime.MemStats
 	runtime.GC()
+	runtime.GC()
 	runtime.ReadMemStats(&before)
 	f()
+	runtime.GC()
 	runtime.GC()
 	runtime.ReadMemStats(&after)
 	return int64(after.HeapAlloc) - int64(before.HeapAlloc)

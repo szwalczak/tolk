@@ -625,12 +625,9 @@ func (p benchProduct) operands(b testing.TB, c *Context, fill func(i int) float3
 }
 
 // BenchmarkMatMul times the tiled kernel and the plain one on
-// benchProducts, and NEON's product beside them at the same m, n and k:
-// tensor.MatMul on every core, or for a batch, each matrix by MatMulSerial
-// on its own core, as nn.Attention runs them. The CPU reads its operands as
-// it wants them, not transposed. The GPU's GFLOPS are by its own time,
-// without a batch's round trip, which a pass shares among its 190 dispatches
-// (derivation 3). The CPU's are by the wall's.
+// benchProducts. The GPU's GFLOPS are by its own time, without a batch's round
+// trip, which a pass shares among its 190 dispatches (derivation 3).
+// BenchmarkMatMulCPU times the CPU's beside them:
 //
 //	go test -run '^$' -bench MatMul ./internal/gpu
 func BenchmarkMatMul(b *testing.B) {
@@ -651,24 +648,34 @@ func BenchmarkMatMul(b *testing.B) {
 			}
 		})
 	}
-	b.Run("cpu", func(b *testing.B) {
-		for _, p := range benchProducts {
-			b.Run(p.String(), func(b *testing.B) {
-				r := tensor.NewRNG(1)
-				nb := p.n1 * p.n2
-				as, bs, cs := make([]*tensor.Tensor, nb), make([]*tensor.Tensor, nb), make([]*tensor.Tensor, nb)
-				for i := range nb {
-					as[i], bs[i], cs[i] = tensor.Randn(r, p.m, p.k), tensor.Randn(r, p.k, p.n), tensor.New(p.m, p.n)
+}
+
+// BenchmarkMatMulCPU times the CPU's product on benchProducts, at the same m,
+// n and k as BenchmarkMatMul's: tensor.MatMul on every core, or for a batch,
+// each matrix by MatMulSerial on its own core, as nn.Attention runs them. The
+// CPU reads its operands as it wants them, not transposed, and its GFLOPS are
+// by the wall's time. It needs no GPU, so it runs where there is none: the
+// products of a step on Windows's CPU, by the AVX2 kernel (step 3 of
+// tasks/12b-cuda.md).
+//
+//	go test -run '^$' -bench MatMulCPU ./internal/gpu
+func BenchmarkMatMulCPU(b *testing.B) {
+	for _, p := range benchProducts {
+		b.Run(p.String(), func(b *testing.B) {
+			r := tensor.NewRNG(1)
+			nb := p.n1 * p.n2
+			as, bs, cs := make([]*tensor.Tensor, nb), make([]*tensor.Tensor, nb), make([]*tensor.Tensor, nb)
+			for i := range nb {
+				as[i], bs[i], cs[i] = tensor.Randn(r, p.m, p.k), tensor.Randn(r, p.k, p.n), tensor.New(p.m, p.n)
+			}
+			for b.Loop() {
+				if nb == 1 {
+					tensor.MatMulInto(cs[0], as[0], bs[0])
+				} else {
+					tensor.ParallelFor(nb, func(i int) { tensor.MatMulSerialInto(cs[i], as[i], bs[i]) })
 				}
-				for b.Loop() {
-					if nb == 1 {
-						tensor.MatMulInto(cs[0], as[0], bs[0])
-					} else {
-						tensor.ParallelFor(nb, func(i int) { tensor.MatMulSerialInto(cs[i], as[i], bs[i]) })
-					}
-				}
-				b.ReportMetric(p.flops()*float64(b.N)/b.Elapsed().Seconds()/1e9, "GFLOPS")
-			})
-		}
-	})
+			}
+			b.ReportMetric(p.flops()*float64(b.N)/b.Elapsed().Seconds()/1e9, "GFLOPS")
+		})
+	}
 }

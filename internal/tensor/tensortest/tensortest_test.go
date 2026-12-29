@@ -1,4 +1,4 @@
-package testutil
+package tensortest
 
 import (
 	"math"
@@ -6,10 +6,9 @@ import (
 	"math/rand/v2"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
-
-	"tolk/internal/tensor"
 )
 
 // sameFloat reports whether x and y are the same float32: the same bits, or
@@ -192,24 +191,37 @@ func TestFMA32Hardware(t *testing.T) {
 
 // TestMatMulBy: each entry starts at 0 and takes the terms in the order p = 0,
 // 1, …, as a step that shifts the sum by a digit shows: for A = [1 2 3; 4 5 6]
-// and the columns (1 1 1) and (2 0 1) of B, the entries are the digits a·b. And
-// the steps of FMA32 and MulAdd32 give a sum of two terms its two values.
+// and the columns (1 1 1) and (2 0 1) of B, the entries are the digits a·b. The
+// steps of FMA32 and MulAdd32 give a sum of two terms its two values. Buffers
+// of other lengths than the shape's panic, too long as well as too short.
 func TestMatMulBy(t *testing.T) {
-	a := tensor.FromSlice([]float32{1, 2, 3, 4, 5, 6}, 2, 3)
-	b := tensor.FromSlice([]float32{1, 2, 1, 0, 1, 1}, 3, 2)
-	c := MatMulBy(func(a, b, c float32) float32 { return 10*c + a*b }, a, b)
-	if !slices.Equal(c.Shape, []int{2, 2}) || !slices.Equal(c.Data, []float32{123, 203, 456, 806}) {
-		t.Errorf("C = %v of shape %v, want [123 203 456 806] of 2×2", c.Data, c.Shape)
+	c := MatMulBy(func(a, b, c float32) float32 { return 10*c + a*b }, []float32{1, 2, 3, 4, 5, 6}, []float32{1, 2, 1, 0, 1, 1}, 2, 3, 2)
+	if !slices.Equal(c, []float32{123, 203, 456, 806}) {
+		t.Errorf("C = %v, want [123 203 456 806]", c)
 	}
-	a = tensor.FromSlice([]float32{-0x1p-60, 1.5}, 1, 2)
-	b = tensor.FromSlice([]float32{1, 1 + 0x1p-23}, 2, 1)
-	if got := MatMulBy(FMA32, a, b).Data[0]; got != 1.5+0x1p-23 {
+	a, b := []float32{-0x1p-60, 1.5}, []float32{1, 1 + 0x1p-23}
+	if got := MatMulBy(FMA32, a, b, 1, 2, 1)[0]; got != 1.5+0x1p-23 {
 		t.Errorf("by FMA32, −2⁻⁶⁰ + 1.5·(1 + 2⁻²³) = %x, want 1.5 + 2⁻²³", got)
 	}
-	if got := MatMulBy(MulAdd32, a, b).Data[0]; got != 1.5+0x1p-22 {
+	if got := MatMulBy(MulAdd32, a, b, 1, 2, 1)[0]; got != 1.5+0x1p-22 {
 		t.Errorf("by MulAdd32, −2⁻⁶⁰ + 1.5·(1 + 2⁻²³) = %x, want 1.5 + 2⁻²²", got)
 	}
-	MustPanicWith(t, "2×3 by 2×3", "testutil: MatMulBy of", func() { MatMulBy(FMA32, tensor.New(2, 3), tensor.New(2, 3)) })
-	MustPanicWith(t, "a vector", "testutil: MatMulBy of", func() { MatMulBy(FMA32, tensor.New(3), tensor.New(3, 2)) })
-	MustPanicWith(t, "by a vector", "testutil: MatMulBy of", func() { MatMulBy(FMA32, tensor.New(2, 3), tensor.New(3)) })
+	for _, c := range []struct {
+		name string
+		a, b []float32
+	}{
+		{"a short", make([]float32, 5), make([]float32, 6)},
+		{"b short", make([]float32, 6), make([]float32, 5)},
+		{"a long", make([]float32, 7), make([]float32, 6)},
+		{"b long", make([]float32, 6), make([]float32, 7)},
+	} {
+		func() {
+			defer func() {
+				if msg, _ := recover().(string); !strings.HasPrefix(msg, "tensortest: MatMulBy of") {
+					t.Errorf("%s: panic %q, want tensortest's", c.name, msg)
+				}
+			}()
+			MatMulBy(FMA32, c.a, c.b, 2, 3, 2)
+		}()
+	}
 }

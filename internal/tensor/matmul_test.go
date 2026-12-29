@@ -6,24 +6,33 @@ import (
 	"runtime"
 	"slices"
 	"testing"
+
+	"tolk/internal/tensor/tensortest"
 )
 
-// matmulKernel is a matmul kernel and its name in test and benchmark names.
+// matmulKernel is a matmul kernel, its name in test and benchmark names, and
+// whether it fuses each step by an instruction of its own: a kernel in
+// assembly, or one that runs matmulFast where that is one (fastFused). A fused
+// kernel gives the bits of the product by FMA32, any other those of
+// matmulNaive, which Go's compiler rounds (reference); on arm64 the two are
+// the same.
 type matmulKernel struct {
-	name string
-	f    func(c, a, b []float32, m, k, n, ldb int)
+	name  string
+	f     func(c, a, b []float32, m, k, n, ldb int)
+	fused bool
 }
 
 // matmulKernels lists every matmul kernel (decision D5); BenchmarkMatMul
 // runs each one. archKernels are those of the machine's architecture: neon on
-// arm64 (matmul_arm64_test.go), none elsewhere.
+// arm64 (matmul_arm64_test.go), avx on amd64 where the processor has AVX2
+// (matmul_amd64_test.go), none elsewhere.
 var matmulKernels = slices.Concat([]matmulKernel{
-	{"naive", matmulNaive},
-	{"ikj", matmulIKJ},
-	{"tiled", matmulTiled},
-	{"blocked", matmulBlocked},
+	{"naive", matmulNaive, false},
+	{"ikj", matmulIKJ, false},
+	{"tiled", matmulTiled, false},
+	{"blocked", matmulBlocked, false},
 }, archKernels, []matmulKernel{
-	{"parallel", matmulParallel},
+	{"parallel", matmulParallel, fastFused()},
 })
 
 // matmulTestKernels are the kernels the tests run: matmulKernels plus
@@ -34,24 +43,44 @@ var matmulKernels = slices.Concat([]matmulKernel{
 // of B of 1, 7, 16 and 20 columns (step 6b of tasks/10-gpt2.md): a column a
 // tile, tiles that leave columns over from the blocks of 4, one block of
 // matmulNEON's assembly, and one block and 4 columns, the last tile of most
-// shapes narrower than the others.
+// shapes narrower than the others; and with B whole in blocks of 1, 5 and 8
+// rows (step 3 of tasks/12b-cuda.md): no panel of 4 rows in a block, a panel
+// and a row left over in each, and two panels, which matmulAVX's copy of a
+// strip serves.
 var matmulTestKernels = slices.Concat(matmulKernels,
-	kernelsBy("tiled", matmulTiledBy, 1, 3), kernelsBy("parallel", matmulParallelBy, 1, 3),
-	kernelsBy("tiles", func(c, a, b []float32, m, k, n, ldb, cols int) {
-		matmulParallelTiled(c, a, b, m, k, n, ldb, 3, cols)
-	}, 1, 7, 16, 20))
+	kernelsBy("tiled", false, matmulTiledBy, 1, 3), kernelsBy("parallel", fastFused(), matmulParallelBy, 1, 3),
+	kernelsBy("tiles", fastFused(), func(c, a, b []float32, m, k, n, ldb, cols int) {
+		matmulParallelTiled(c, a, b, m, k, n, ldb, 3, fastRows(), cols)
+	}, 1, 7, 16, 20),
+	kernelsBy("rows", fastFused(), func(c, a, b []float32, m, k, n, ldb, rows int) {
+		matmulParallelTiled(c, a, b, m, k, n, ldb, 3, rows, max(n, 1))
+	}, 1, 5, 8))
 
 // kernelsBy returns one kernel for each of the values x: f with its last
-// argument set to x, named name followed by x. For matmulTiledBy x is the
-// tile size, for matmulParallelBy the number of workers.
-func kernelsBy(name string, f func(c, a, b []float32, m, k, n, ldb, x int), xs ...int) []matmulKernel {
+// argument set to x, named name followed by x, fused if f is. For
+// matmulTiledBy x is the tile size, for matmulParallelBy the number of
+// workers.
+func kernelsBy(name string, fused bool, f func(c, a, b []float32, m, k, n, ldb, x int), xs ...int) []matmulKernel {
 	kernels := make([]matmulKernel, len(xs))
 	for i, x := range xs {
 		kernels[i] = matmulKernel{fmt.Sprintf("%s%d", name, x), func(c, a, b []float32, m, k, n, ldb int) {
 			f(c, a, b, m, k, n, ldb, x)
-		}}
+		}, fused}
 	}
 	return kernels
+}
+
+// reference returns the bits that a kernel must give for the product of a
+// and b (s's, B contiguous): tensortest.MatMulBy's with FMA32 if it is fused,
+// and matmulNaive's, Go's own rounding, if not. On arm64 the two are the same,
+// and on amd64 at GOAMD64=v1 they are not.
+func reference(fused bool, a, b []float32, s matmulShape) []float32 {
+	if fused {
+		return tensortest.MatMulBy(tensortest.FMA32, a, b, s.m, s.k, s.n)
+	}
+	c := make([]float32, s.m*s.n)
+	matmulNaive(c, a, b, s.m, s.k, s.n, s.n)
+	return c
 }
 
 // matmulShape is the shape of a product (m×k)·(k×n), named m×k×n in test
@@ -231,27 +260,27 @@ func TestMatMulKernels(t *testing.T) {
 
 // TestMatMulKernelsBitForBit checks the prediction of derivation 6. Every
 // kernel adds the terms of each cᵢⱼ in the order p = 0, 1, …, k−1, starting
-// from 0, and the compiler treats each x*y + z the same way (on arm64 it
-// fuses it into one FMADDS, on amd64 at GOAMD64=v1 it never fuses, and at v3
-// this test fails: the package comment), so every kernel gives naive's result
-// bit for bit. Correctness rests on TestMatMulKernels: a kernel that fails only
-// here sums in another order or rounds differently. Each kernel runs with B's
-// rows apart by each of rowGaps, and must give naive's result with B contiguous:
-// a gap moves where the numbers are, not what is added. Naive runs too, which
-// at no gap is the reference itself.
+// from 0. A kernel in Go rounds each step as the compiler does every x*y + z
+// (on arm64 it fuses it into one FMADDS, on amd64 at GOAMD64=v1 it never
+// fuses, and at v3 this test fails: the package comment), and so gives naive's
+// result bit for bit; a fused one gives the product by FMA32 (reference, D4 of
+// tasks/12b-cuda.md). Correctness rests on TestMatMulKernels: a kernel that
+// fails only here sums in another order or rounds differently. Each kernel runs
+// with B's rows apart by each of rowGaps, and must give the reference's result
+// with B contiguous: a gap moves where the numbers are, not what is added.
+// Naive runs too, which at no gap is a reference itself.
 func TestMatMulKernelsBitForBit(t *testing.T) {
 	for _, kr := range matmulTestKernels {
 		t.Run(kr.name, func(t *testing.T) {
 			for _, s := range matmulTestShapes {
 				a, b := s.inputs()
-				want := make([]float32, s.m*s.n)
-				matmulNaive(want, a, b, s.m, s.k, s.n, s.n)
+				want := reference(kr.fused, a, b, s)
 				for _, gap := range rowGaps {
 					bs, ldb := spaced(b, s.k, s.n, gap)
 					got := make([]float32, s.m*s.n)
 					kr.f(got, a, bs, s.m, s.k, s.n, ldb)
 					if differ := bitDiffs(got, want); differ > 0 {
-						t.Errorf("%v, B's rows %d apart: %d of %d elements differ from naive", s, ldb, differ, len(got))
+						t.Errorf("%v, B's rows %d apart: %d of %d elements differ from the reference", s, ldb, differ, len(got))
 					}
 				}
 			}
@@ -312,22 +341,22 @@ func edgeShapes() []matmulShape {
 }
 
 // colsKernel is a kernel on the columns [j0, j1) of C, whose rows are n apart:
-// matmulBlockedCols, matmulNEONCols, or matmulFastCols, one of them.
+// matmulBlockedCols, matmulNEONCols, matmulAVXCols, or matmulFastCols, one of
+// them.
 type colsKernel func(c, a, b []float32, m, k, n, ldb, j0, j1 int)
 
 // testCols checks f, a kernel on the columns [j0, j1) of C, at the shapes of
 // the edges (edgeShapes) and every 0 ≤ j0 ≤ j1 ≤ n, with B's rows apart by
-// each of rowGaps: it gives matmulBlocked's bits in the columns [j0, j1), and
-// leaves the other columns as they were. An element written twice, once by
-// matmulNEON's assembly and once by the Go kernel, or by two tiles of
-// matmulParallelTiled, would get the same bits both times, so only C filled
-// with the sentinel shows it.
-func testCols(t *testing.T, f colsKernel) {
+// each of rowGaps: it gives the reference's bits in the columns [j0, j1), the
+// fused one's if fused, and leaves the other columns as they were. An element
+// written twice, once by the assembly's blocks and once by the columns left
+// over, or by two tiles of matmulParallelTiled, would get the same bits both
+// times, so only C filled with the sentinel shows it.
+func testCols(t *testing.T, f colsKernel, fused bool) {
 	t.Helper()
 	for _, s := range edgeShapes() {
 		a, b := s.inputs()
-		want := make([]float32, s.m*s.n)
-		matmulBlocked(want, a, b, s.m, s.k, s.n, s.n)
+		want := reference(fused, a, b, s)
 		got := make([]float32, s.m*s.n)
 		for _, gap := range rowGaps {
 			bs, ldb := spaced(b, s.k, s.n, gap)
@@ -349,16 +378,95 @@ func testCols(t *testing.T, f colsKernel) {
 // TestMatMulBlockedCols checks the part of matmulBlocked that matmulNEON calls
 // for the columns that do not fill a block of 16, and matmulParallelTiled for
 // each block of a tile on the Go kernel: testCols.
-func TestMatMulBlockedCols(t *testing.T) { testCols(t, matmulBlockedCols) }
+func TestMatMulBlockedCols(t *testing.T) { testCols(t, matmulBlockedCols, false) }
 
 // TestMatMulFastCols checks matmulFastCols, which matmulParallelTiled runs on
 // each block of a tile (step 6b of tasks/10-gpt2.md): testCols. On arm64 it is
 // matmulNEONCols, whose assembly then starts at every column j0, not only at
 // multiples of 16, and runs on ⌊(j1−j0)/16⌋ blocks, with matmulBlockedCols on
-// the columns left over; under purego it is matmulBlockedCols. A matmulFastCols
-// that wrote all n columns would pass the tests of the tiled product, since
-// each tile would write C's own bits, and fails here.
-func TestMatMulFastCols(t *testing.T) { testCols(t, matmulFastCols) }
+// the columns left over; on amd64 with AVX2 it is matmulAVXCols, with avxCols
+// on them; under purego it is matmulBlockedCols. A matmulFastCols that wrote
+// all n columns would pass the tests of the tiled product, since each tile
+// would write C's own bits, and fails here.
+func TestMatMulFastCols(t *testing.T) { testCols(t, matmulFastCols, fastFused()) }
+
+// asmPart is one part of an assembly kernel, which run calls on the whole of
+// an m×k×n product with B's rows ldb apart, and the elements of C that it
+// writes there: neonBlocks's 4×16 blocks, say, or avxRows's 1×16 blocks in
+// every row.
+type asmPart struct {
+	name   string
+	run    func(c, a, b []float32, s matmulShape, ldb int)
+	writes func(s matmulShape, i, j int) bool
+}
+
+// blocksOf and rowsOf are where an assembly kernel's 4×16 and 1×16 blocks are,
+// run on all of C: in the rows of whole blocks of 4, or in every row, and in
+// the columns of whole blocks of 16.
+func blocksOf(s matmulShape, i, j int) bool { return i < s.m-s.m%4 && rowsOf(s, i, j) }
+func rowsOf(s matmulShape, _, j int) bool   { return j < s.n-s.n%16 }
+
+// testAsm checks an assembly kernel and its parts against the fused reference,
+// bit for bit, at the shapes of the edges (edgeShapes), with B's rows apart by
+// each of rowGaps. Each part must write every element that it owns with the
+// reference's bits, and leave every other one as it was (checkWritten). With
+// TestMatMulBlockedCols, or with the part of the columns left over among the
+// parts, this shows that the kernel writes each element of C once, by one of
+// its parts, which the bits of a whole product cannot show. Then the kernel,
+// all of its parts, must give all of the reference's bits.
+// TestMatMulKernelsBitForBit runs it on the shapes of every kernel, and
+// TestMatMulKernelsInBounds against pages that cannot be read.
+func testAsm(t *testing.T, parts []asmPart, kernel func(c, a, b []float32, m, k, n, ldb int)) {
+	t.Helper()
+	for _, s := range edgeShapes() {
+		a, b := s.inputs()
+		want := reference(true, a, b, s)
+		for _, gap := range rowGaps {
+			bs, ldb := spaced(b, s.k, s.n, gap)
+			for _, part := range parts {
+				got := slices.Repeat([]float32{sentinel}, s.m*s.n)
+				part.run(got, a, bs, s, ldb)
+				if err := checkWritten(got, want, s.m, s.n, func(i, j int) bool { return part.writes(s, i, j) }); err != nil {
+					t.Errorf("%v, B's rows %d apart: %s: %v", s, ldb, part.name, err)
+				}
+			}
+			got := slices.Repeat([]float32{sentinel}, s.m*s.n)
+			kernel(got, a, bs, s.m, s.k, s.n, ldb)
+			if differ := bitDiffs(got, want); differ > 0 {
+				t.Errorf("%v, B's rows %d apart: %d of %d elements differ from the reference", s, ldb, differ, len(want))
+			}
+		}
+	}
+}
+
+// testAsmPanics: an assembly kernel on the columns [j0, j1), checked by
+// checkAsm, panics before its assembly runs when a buffer is one element too
+// short for its product, which would read or write past its end, and when the
+// columns are outside [0, n) or reversed, which would move its start. At
+// 4×4×16 the product is one 4×16 block, and nothing is left for the columns
+// left over, whose Go kernel's bounds checks would panic otherwise. B is too
+// short twice: for its rows n apart, and for its rows n + 4 apart though it
+// would hold them n apart. The assembly does not run, so this holds on a
+// processor that could not run it.
+func testAsmPanics(t *testing.T, f colsKernel) {
+	t.Helper()
+	const m, k, n = 4, 4, 16
+	buffers := func(da, db, dc int) (c, a, b []float32) {
+		return make([]float32, m*n+dc), make([]float32, m*k+da), make([]float32, k*n+db)
+	}
+	testPanics(t, []panicCase{
+		{"a short", func() { c, a, b := buffers(-1, 0, 0); f(c, a, b, m, k, n, n, 0, n) }},
+		{"b short", func() { c, a, b := buffers(0, -1, 0); f(c, a, b, m, k, n, n, 0, n) }},
+		{"c short", func() { c, a, b := buffers(0, 0, -1); f(c, a, b, m, k, n, n, 0, n) }},
+		{"b short for its stride", func() {
+			c, a, b := buffers(0, span(k, n, n+4)-1-k*n, 0)
+			f(c, a, b, m, k, n, n+4, 0, n)
+		}},
+		{"a column before 0", func() { c, a, b := buffers(0, 0, 0); f(c, a, b, m, k, n, n, -1, n) }},
+		{"the columns reversed", func() { c, a, b := buffers(0, 0, 0); f(c, a, b, m, k, n, n, 9, 8) }},
+		{"a column past n", func() { c, a, b := buffers(0, 0, 0); f(c, a, b, m, k, n, n, 0, n+1) }},
+	})
+}
 
 // inTiles returns matmulFastCols run over the tiles of cols columns of C, one
 // after another on the calling goroutine, all the rows at once: the blocks of
@@ -398,19 +506,18 @@ func TestTileCols(t *testing.T) {
 
 // TestMatMulDispatch runs MatMul just below parallelMin, where it uses
 // matmulFast, and at it, where it uses matmulParallel. Either way the
-// result is naive's bit for bit (derivation 6); which kernel ran shows only
-// in the speed.
+// result is the reference's bit for bit (derivation 6), the fused one where
+// matmulFast is (fastFused); which kernel ran shows only in the speed.
 func TestMatMulDispatch(t *testing.T) {
 	const n = 64
 	m := parallelMin / (n * n)
 	for _, s := range []matmulShape{{m - 1, n, n}, {m, n, n}} {
 		t.Run(s.String(), func(t *testing.T) {
 			a, b := s.inputs()
-			want := make([]float32, s.m*s.n)
-			matmulNaive(want, a, b, s.m, s.k, s.n, s.n)
+			want := reference(fastFused(), a, b, s)
 			got := MatMul(FromSlice(a, s.m, s.k), FromSlice(b, s.k, s.n))
 			if differ := bitDiffs(got.Data, want); differ > 0 {
-				t.Errorf("%d of %d elements differ from naive", differ, len(want))
+				t.Errorf("%d of %d elements differ from the reference", differ, len(want))
 			}
 		})
 	}
@@ -488,7 +595,7 @@ func BenchmarkMatMul(b *testing.B) {
 // derivation 5 suggests (step 8). Its name leaves out MatMul, so the
 // benchmark protocol (-bench MatMul) skips it.
 func BenchmarkTileSize(b *testing.B) {
-	benchmarkKernels(b, kernelsBy("tiled", matmulTiledBy, 16, 32, 64, 128, 256), benchmarkShapes)
+	benchmarkKernels(b, kernelsBy("tiled", false, matmulTiledBy, 16, 32, 64, 128, 256), benchmarkShapes)
 }
 
 // BenchmarkWorkers measures matmulParallelBy's speedup over matmulFast, the
@@ -497,8 +604,8 @@ func BenchmarkTileSize(b *testing.B) {
 // N = 32 and 48, between which parallelism starts to pay off. Like
 // BenchmarkTileSize, the benchmark protocol skips it.
 func BenchmarkWorkers(b *testing.B) {
-	kernels := slices.Concat([]matmulKernel{{"fast", matmulFast}},
-		kernelsBy("parallel", matmulParallelBy, 1, 2, 4, 8))
+	kernels := slices.Concat([]matmulKernel{{"fast", matmulFast, fastFused()}},
+		kernelsBy("parallel", fastFused(), matmulParallelBy, 1, 2, 4, 8))
 	benchmarkKernels(b, kernels, slices.Concat([]matmulShape{{32, 32, 32}, {48, 48, 48}}, benchmarkShapes))
 }
 
@@ -520,12 +627,36 @@ var tileShapes = []matmulShape{
 func BenchmarkTiles(b *testing.B) {
 	w := runtime.GOMAXPROCS(0)
 	whole := matmulKernel{"whole", func(c, a, b []float32, m, k, n, ldb int) {
-		matmulParallelTiled(c, a, b, m, k, n, ldb, w, max(n, 1))
-	}}
-	tiled := kernelsBy("cols", func(c, a, b []float32, m, k, n, ldb, cols int) {
-		matmulParallelTiled(c, a, b, m, k, n, ldb, w, cols)
+		matmulParallelTiled(c, a, b, m, k, n, ldb, w, fastRows(), max(n, 1))
+	}, fastFused()}
+	tiled := kernelsBy("cols", fastFused(), func(c, a, b []float32, m, k, n, ldb, cols int) {
+		matmulParallelTiled(c, a, b, m, k, n, ldb, w, fastRows(), cols)
 	}, 64, 128, 256, 512, 1024)
 	benchmarkKernels(b, slices.Concat([]matmulKernel{whole}, tiled), tileShapes)
+}
+
+// blockShapes are the products of BenchmarkBlockRows (step 3 of
+// tasks/12b-cuda.md), m×k by k×n: 1024³; from a step of S (d = 128) the
+// gradients of Out's and Proj's weights, 128 rows; from a step of M (d = 256)
+// Fc₁ and the gradient of its weight, and the head's dY, k = 4096; from GPT-2's
+// evaluation Fc₂, k = 3072.
+var blockShapes = []matmulShape{
+	{1024, 1024, 1024}, {128, 2048, 128}, {128, 2048, 384}, {2048, 256, 1024}, {256, 2048, 1024},
+	{2048, 4096, 256}, {1024, 3072, 768},
+}
+
+// BenchmarkBlockRows runs matmulParallelTiled on every core in blocks of 4 to
+// 128 rows, with the tiles of tileCols, on blockShapes: where packedRows goes.
+// Taller blocks share a copy of B's strips among more panels of matmulAVX, and
+// leave fewer blocks to the workers. Like BenchmarkTileSize, the benchmark
+// protocol skips it:
+//
+//	go test -run '^$' -bench BlockRows ./internal/tensor
+func BenchmarkBlockRows(b *testing.B) {
+	w := runtime.GOMAXPROCS(0)
+	benchmarkKernels(b, kernelsBy("rows", fastFused(), func(c, a, b []float32, m, k, n, ldb, rows int) {
+		matmulParallelTiled(c, a, b, m, k, n, ldb, w, rows, tileCols(k, n))
+	}, 4, 16, 32, 64, 128), blockShapes)
 }
 
 // rowShapes are the products of one row in a cached step of generation (step 7
@@ -540,11 +671,12 @@ var rowShapes = []matmulShape{
 
 // BenchmarkOneRow runs the kernels of a product of one row on rowShapes: the
 // Go kernel's, matmulBlocked's leftover rows, and matmulFast, which is
-// matmulNEON on arm64. Like BenchmarkTileSize, the benchmark protocol skips it:
+// matmulNEON on arm64 and matmulAVX on amd64 with AVX2. Like
+// BenchmarkTileSize, the benchmark protocol skips it:
 //
 //	go test -run '^$' -bench OneRow ./internal/tensor
 func BenchmarkOneRow(b *testing.B) {
-	benchmarkKernels(b, []matmulKernel{{"blocked", matmulBlocked}, {"fast", matmulFast}}, rowShapes)
+	benchmarkKernels(b, []matmulKernel{{"blocked", matmulBlocked, false}, {"fast", matmulFast, fastFused()}}, rowShapes)
 }
 
 // benchmarkKernels runs each kernel on each of the shapes. Besides ns/op it

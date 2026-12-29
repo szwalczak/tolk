@@ -71,11 +71,12 @@ func faults(f func()) (faulted bool) {
 }
 
 // TestMatMulKernelsInBounds runs the kernels of the architecture, matmulNEON
-// on arm64, with A, B and C each against a page that cannot be read or
-// written: at their ends, then at their starts. The kernels in Go have bounds
-// checks, but the assembly has none, so this is the test that it touches no
-// memory outside its slices. A fault panics, by debug.SetPanicOnFault, and
-// fails the test; the result must still be naive's, bit for bit. The shapes
+// on arm64 and matmulAVX on amd64 with AVX2, with A, B and C each against a
+// page that cannot be read or written: at their ends, then at their starts.
+// The kernels in Go have bounds checks, but the assembly has none, so this is
+// the test that it touches no memory outside its slices. A fault panics, by
+// debug.SetPanicOnFault, and fails the test; the result must still be the
+// reference's, bit for bit. The shapes
 // are matmulTestShapes and edgeShapes. Only the latter have m mod 4 = 0 with
 // k mod 4 ≠ 0 and n ≥ 16, where the last row of A ends in the assembly's
 // single steps. B's rows are apart by each of rowGaps, and B ends with its last
@@ -97,16 +98,15 @@ func TestMatMulKernelsInBounds(t *testing.T) {
 	for _, s := range shapes {
 		most = max(most, s.m*s.k, s.k*(s.n+slices.Max(rowGaps)), s.m*s.n)
 	}
-	for _, kr := range slices.Concat([]matmulKernel{{"blocked", matmulBlocked}}, archKernels,
-		[]matmulKernel{{"fast in tiles of 20", inTiles(20)}}) {
+	for _, kr := range slices.Concat([]matmulKernel{{"blocked", matmulBlocked, false}}, archKernels,
+		[]matmulKernel{{"fast in tiles of 20", inTiles(20), fastFused()}}) {
 		for _, atEnd := range []bool{true, false} {
 			t.Run(fmt.Sprintf("%s/end=%t", kr.name, atEnd), func(t *testing.T) {
 				memA, memB, memC := guarded(t, most), guarded(t, most), guarded(t, most)
 				defer debug.SetPanicOnFault(debug.SetPanicOnFault(true))
 				for _, s := range shapes {
 					a0, b0 := s.inputs()
-					want := make([]float32, s.m*s.n)
-					matmulNaive(want, a0, b0, s.m, s.k, s.n, s.n)
+					want := reference(kr.fused, a0, b0, s)
 					for _, gap := range rowGaps {
 						bs, ldb := spaced(b0, s.k, s.n, gap)
 						a, b := against(memA, a0, atEnd), against(memB, bs, atEnd)
@@ -120,7 +120,7 @@ func TestMatMulKernelsInBounds(t *testing.T) {
 							kr.f(c, a, b, s.m, s.k, s.n, ldb)
 						}()
 						if differ := bitDiffs(c, want); differ > 0 {
-							t.Errorf("%v, B's rows %d apart: %d of %d elements differ from naive", s, ldb, differ, len(want))
+							t.Errorf("%v, B's rows %d apart: %d of %d elements differ from the reference", s, ldb, differ, len(want))
 						}
 					}
 				}

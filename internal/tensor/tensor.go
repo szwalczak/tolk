@@ -8,7 +8,11 @@
 // Phase 10 cut a B too wide for the caches into tiles of its columns
 // (tasks/10-gpt2.md). Phase 11 gave it bf16, a format of 16 bits to store
 // numbers in, rounded to nearest or stochastically, whose arithmetic stays
-// float32's (bf16.go, tasks/11-modern.md).
+// float32's (bf16.go, tasks/11-modern.md). Phase 12b gave amd64 a matrix
+// product in AVX2 and FMA, which rounds each step once as NEON's does, where
+// the processor has them, and reads each strip of B from a copy whose rows lie
+// in order (matmul_amd64.s, cpu_amd64.s, tasks/12b-cuda.md); MatMulFused says
+// whether it runs.
 //
 // On amd64 the module is built for GOAMD64=v1, Go's default. From v3 on the
 // compiler fuses x*y + z where both halves are in registers and nowhere else,

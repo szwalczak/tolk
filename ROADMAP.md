@@ -1141,7 +1141,9 @@ warps and shared memory beside Metal's SIMD groups and threadgroup memory.
   at 1 to 2% of what a core can do (measured in step 2), and unfused: Go fuses a multiply-add on
   arm64 and not on amd64, so the CPU's bits differ by architecture. A kernel in AVX2 and FMA,
   beside phase 8's NEON, gives back both the speed and arm64's bits of the product (the user's
-  decision, 2026-12-03).
+  decision, 2026-12-03). Since step 3 it does: a core of the machine's Xeon reaches 67 GFLOPS at
+  1024³, 72% of its measured peak, with each strip of B copied once so that its rows run in order,
+  and phase 7's run takes 26 minutes there, against about 3 hours on Go's kernel and the M3's 7.
 - `internal/cuda`: the driver API (`nvcuda.dll`, which NVIDIA's driver installs) and NVRTC
   (`nvrtc64_*.dll`, from the CUDA Toolkit or NVIDIA's redistributable archive), through
   `syscall`, on windows/amd64 only, with a stub elsewhere. No cuBLAS, and no CUDA runtime API.

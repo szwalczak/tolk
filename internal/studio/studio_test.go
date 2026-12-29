@@ -1448,18 +1448,26 @@ func TestSubscribe(t *testing.T) {
 // 2 s. Every error is either nil or wraps ErrState, and every status they
 // read is consistent. So that the test is not one of refusals, at least one
 // run has started, one has been stopped, one sample has been drawn from a
-// model that has trained, and one text has been scored by one.
+// model that has trained, and one text has been scored by one. They go on
+// past 2 s until each has happened, for 30 s at most: on Windows, with go test
+// ./... beside it, a run of 2 s saw no status of a stopped run (step 3 of
+// tasks/12b-cuda.md).
 func TestRace(t *testing.T) {
 	dir := testutil.CorpusDir(t, abText)
 	withGPT2(t, dir)
 	s := newSession(t, dir)
-	deadline := time.Now().Add(2 * time.Second)
+	start := time.Now()
 	var trains, stops, samples, scores atomic.Int64
+	done := func() bool {
+		all := trains.Load() > 0 && stops.Load() > 0 && samples.Load() > 0 && scores.Load() > 0
+		took := time.Since(start)
+		return took > 30*time.Second || took > 2*time.Second && all
+	}
 	var wg sync.WaitGroup
 	for g := range 8 {
 		wg.Go(func() {
 			rng := tensor.NewRNG(uint64(g))
-			for time.Now().Before(deadline) {
+			for !done() {
 				var err error
 				switch rng.IntN(11) {
 				case 0:

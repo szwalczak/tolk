@@ -29,25 +29,35 @@ func TestMaxRSS(t *testing.T) {
 	}
 }
 
-// TestCPUTime: one goroutine that computes for 200 ms of the clock uses close
-// to 200 ms of CPU, nearly all of it in user mode, and the times never come
-// down. The bounds are wide, since a busy machine gives the goroutine less than
-// a core, and Windows counts in ticks of 15.6 ms; a time read in the wrong
-// unit, a tenth or ten times as long, lies outside them.
+// TestCPUTime: one goroutine that computes until CPUTime says it has used
+// 200 ms in user mode gets there within 8 times as long of the clock, and the
+// time in system mode stays between 0 and that. The clock is wide, since a busy
+// machine gives the goroutine less than a core: on Windows, with go test ./...
+// beside it, 200 ms of the clock once read as no CPU time at all (step 3 of
+// tasks/12b-cuda.md), and Windows counts in ticks of 15.6 ms. A time read in
+// the wrong unit still fails: a tenth would need 2 s of computing, more than
+// the clock allows, and ten times as long would come in 20 ms, less than half
+// the CPU time it says, which one goroutine cannot use.
 func TestCPUTime(t *testing.T) {
 	const d = 200 * time.Millisecond
 	u0, s0 := CPUTime(t)
 	x := 1.0
-	for start := time.Now(); time.Since(start) < d; {
-		for range 1000 {
+	start := time.Now()
+	var user, sys time.Duration
+	for user < d && time.Since(start) < 8*d {
+		for range 100_000 {
 			x = x*0.5 + 1
 		}
+		u1, s1 := CPUTime(t)
+		user, sys = u1-u0, s1-s0
 	}
-	u1, s1 := CPUTime(t)
-	user, sys := u1-u0, s1-s0
-	t.Logf("%v of computing: %v in user mode, %v in system mode (x = %v)", d, user, sys, x)
-	if user < d/4 || user > 4*d {
-		t.Errorf("%v of CPU time in user mode, want about %v", user, d)
+	clock := time.Since(start)
+	t.Logf("%v of the clock: %v in user mode, %v in system mode (x = %v)", clock, user, sys, x)
+	if user < d {
+		t.Errorf("%v of CPU time in user mode after %v of the clock, want %v", user, clock, d)
+	}
+	if user > 2*clock {
+		t.Errorf("%v of CPU time in user mode in %v of the clock: more than one goroutine uses", user, clock)
 	}
 	if sys < 0 || sys > user {
 		t.Errorf("%v of CPU time in system mode, want between 0 and user mode's %v", sys, user)

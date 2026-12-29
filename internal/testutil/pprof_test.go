@@ -202,12 +202,22 @@ func spin(n int) uint64 {
 	return x
 }
 
+// spinShare is the least of a profile's total that spin must have, when spin
+// is all that the profiled code runs: half, or a quarter on Windows, whose
+// profiler samples every thread that is not parked, running or not. On a
+// loaded machine half of the samples were another thread's (step 2 of
+// tasks/12b-cuda.md), and 58% of a labeled part's (step 3).
+func spinShare(total time.Duration) time.Duration {
+	if runtime.GOOS == "windows" {
+		return total / 4
+	}
+	return total / 2
+}
+
 // TestReadProfileOfRuntime: a profile that runtime/pprof wrote while spin ran
 // about 0.3 s on one core. Its total is some of that, its flat times add up to
-// it, and spin has at least half of it, or a quarter on Windows. The work is
-// fixed, not the time, so that a loaded machine only makes it slower; but
-// Windows's profiler samples every thread that is not parked, running or not,
-// and on a loaded machine half of the samples were another thread's.
+// it, and spin has at least spinShare of it. The work is fixed, not the time,
+// so that a loaded machine only makes it slower.
 func TestReadProfileOfRuntime(t *testing.T) {
 	var b bytes.Buffer
 	if err := pprof.StartCPUProfile(&b); err != nil {
@@ -223,10 +233,7 @@ func TestReadProfileOfRuntime(t *testing.T) {
 	for _, d := range p.Flat {
 		sum += d
 	}
-	own, least := p.Flat["tolk/internal/testutil.spin"], p.Total/2
-	if runtime.GOOS == "windows" {
-		least = p.Total / 4
-	}
+	own, least := p.Flat["tolk/internal/testutil.spin"], spinShare(p.Total)
 	t.Logf("total %v, spin %v (x = %d)", p.Total, own, x)
 	if !(p.Total >= 50*time.Millisecond) || sum != p.Total || !(own >= least) {
 		t.Errorf("total %v, flat %v in all and %v in spin; want ≥ 50ms, the total, and at least %v", p.Total, sum, own, least)
@@ -235,7 +242,7 @@ func TestReadProfileOfRuntime(t *testing.T) {
 
 // TestReadLabeledProfileOfRuntime: spin ran under pprof.Do with a label, and
 // then as long again without it. The labeled profile has at least 50 ms less
-// than the whole, and spin has most of it.
+// than the whole, and spin has at least spinShare of it.
 func TestReadLabeledProfileOfRuntime(t *testing.T) {
 	var b bytes.Buffer
 	if err := pprof.StartCPUProfile(&b); err != nil {
@@ -255,8 +262,8 @@ func TestReadLabeledProfileOfRuntime(t *testing.T) {
 	}
 	own := p.Flat["tolk/internal/testutil.spin"]
 	t.Logf("whole %v, labeled %v, spin in it %v (x = %d)", whole.Total, p.Total, own, x)
-	if !(p.Total >= 50*time.Millisecond) || !(p.Total <= whole.Total-50*time.Millisecond) || !(own >= p.Total/2) {
-		t.Errorf("labeled %v of %v, spin %v; want ≥ 50ms, at least 50ms less than the whole, and spin at least half", p.Total, whole.Total, own)
+	if least := spinShare(p.Total); !(p.Total >= 50*time.Millisecond) || !(p.Total <= whole.Total-50*time.Millisecond) || !(own >= least) {
+		t.Errorf("labeled %v of %v, spin %v; want ≥ 50ms, at least 50ms less than the whole, and spin at least %v", p.Total, whole.Total, own, least)
 	}
 }
 

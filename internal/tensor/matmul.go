@@ -25,17 +25,27 @@ import (
 // error. For k = 0 every sum is empty, so C is all zeros.
 //
 // It runs the fastest kernel (step 12): matmulFast on one core, which is
-// matmulNEON on arm64 (step 13 of tasks/08-tinystories.md) and matmulBlocked
-// elsewhere, or matmulParallel on every core once m·k·n reaches parallelMin.
-// All of them add the terms of each cᵢⱼ in the order of matmulNaive, so the
-// result does not depend on the choice, nor on the number of cores, nor on the
-// build tag purego (derivation 6). It does depend on the architecture (D4 of
-// tasks/12b-cuda.md): arm64 fuses each step into one multiply-add, rounded
-// once, and amd64 at GOAMD64=v1, which the module is built for, rounds the
-// product and then the sum. TestMatMulBits holds both.
+// matmulNEON on arm64 (step 13 of tasks/08-tinystories.md), matmulAVX on amd64
+// where the processor has AVX2 and FMA (D5 of tasks/12b-cuda.md), and
+// matmulBlocked elsewhere, or matmulParallel on every core once m·k·n reaches
+// parallelMin. All of them add the terms of each cᵢⱼ in the order of
+// matmulNaive, so the result does not depend on the choice, nor on the number
+// of cores (derivation 6). How each step rounds does depend on the machine,
+// and MatMulFused says which.
 //
 // Panics unless a and b are 2-D and a.Shape[1] == b.Shape[0].
 func MatMul(a, b *Tensor) *Tensor { return matmul(nil, a, b, true) }
+
+// MatMulFused reports whether MatMul rounds each step of its sums once, a
+// fused multiply-add, as tensortest.MatMulBy with FMA32 does (D4 of
+// tasks/12b-cuda.md): on arm64, where Go's compiler fuses x*y + z and NEON's
+// FMLA does too, and on amd64 where the AVX2 kernel runs. On amd64 without it,
+// since the processor lacks AVX2 or FMA or the build tag purego leaves it out,
+// each step rounds the product and then the sum, as Go does at GOAMD64=v1,
+// which the module is built for. TestMatMulBits holds both. On other architectures it reports false, though Go may fuse there:
+// how it rounds is not written down for them. MatMulSerial and the Into forms
+// round as MatMul does.
+func MatMulFused() bool { return runtime.GOARCH == "arm64" || fastFused() }
 
 // MatMulSerial is MatMul on the calling goroutine, with matmulFast at every
 // size (D7 of tasks/08-tinystories.md): for the products inside a unit of
@@ -252,8 +262,8 @@ func matmulBlocked(c, a, b []float32, m, k, n, ldb int) {
 // are still n apart, as B's are ldb: the 4×4 blocks from column j0 on while 4
 // columns are left before j1, then the columns left over in the blocks of 4
 // rows, and the rows left over across [j0, j1). The other columns are left
-// unchanged: matmulNEON's assembly has computed them, or another tile of
-// matmulParallelTiled does (step 6b of tasks/10-gpt2.md). 0 ≤ j0 ≤ j1 ≤ n;
+// unchanged: matmulNEON's assembly on arm64 has computed them, or another
+// tile of matmulParallelTiled does (step 6b of tasks/10-gpt2.md). 0 ≤ j0 ≤ j1 ≤ n;
 // this is not checked. At j0 = 0 and j1 = n it is matmulBlocked.
 func matmulBlockedCols(c, a, b []float32, m, k, n, ldb, j0, j1 int) {
 	m4, j4 := m-m%4, j1-(j1-j0)%4
@@ -292,11 +302,13 @@ func matmulBlockedCols(c, a, b []float32, m, k, n, ldb, j0, j1 int) {
 }
 
 // parallelRows is the number of rows of C in each block of
-// matmulParallelTiled: the height of matmulBlocked's 4×4 block and of
-// matmulNEON's 4×16, so only the last block has rows left over. Every 4 rows
-// read all of B's tile whatever the block size, so smaller blocks cost only
-// more steps of the counter, and leave less work for the slowest core at the
-// end (derivation 5). Of 4, 8, 16 and 32 rows, 4 was the fastest (step 10).
+// matmulParallelTiled for the kernels that read B in place, matmulBlocked and
+// matmulNEON (fastRows): the height of their 4×4 and 4×16 blocks, so only the
+// last block has rows left over. Every 4 rows read all of B's tile whatever
+// the block size, so smaller blocks cost only more steps of the counter, and
+// leave less work for the slowest core at the end (derivation 5). Of 4, 8, 16
+// and 32 rows, 4 was the fastest (step 10). matmulAVX copies B first, once for
+// each block, and wants blocks taller (packedRows).
 const parallelRows = 4
 
 // matmulParallel computes C = A·B like matmulNaive (same buffers, lengths and
@@ -307,19 +319,27 @@ func matmulParallel(c, a, b []float32, m, k, n, ldb int) {
 }
 
 // matmulParallelBy computes C = A·B like matmulNaive, with up to w workers:
-// matmulParallelTiled with the tiles of tileCols, so B whole while it has at
-// most wholeBytes (step 6b of tasks/10-gpt2.md).
+// matmulParallelTiled with blocks of the rows that the kernel wants (fastRows)
+// and the tiles of tileCols, so B whole while it has at most wholeBytes (step
+// 6b of tasks/10-gpt2.md). A worker alone takes all the rows of a tile at once,
+// which for the kernels that read B in place is the same as their blocks one
+// after another, and lets matmulAVX copy each strip of B once.
 //
 // Panics if w < 1.
 func matmulParallelBy(c, a, b []float32, m, k, n, ldb, w int) {
-	matmulParallelTiled(c, a, b, m, k, n, ldb, w, tileCols(k, n))
+	rows := fastRows()
+	if w == 1 {
+		rows = max(m, 1)
+	}
+	matmulParallelTiled(c, a, b, m, k, n, ldb, w, rows, tileCols(k, n))
 }
 
 // matmulParallelTiled computes C = A·B like matmulNaive, with up to w workers
 // running matmulFastCols at once, each on its own blocks of C (derivation 5;
-// step 6b of tasks/10-gpt2.md). A block is the rows I = [i₀, i₁) of C, 4 of
-// them, and the columns J = [j₀, j₁) of one tile, cols of them, the last tile
-// fewer. It needs only the same rows of A and the same columns of B:
+// step 6b of tasks/10-gpt2.md). A block is the rows I = [i₀, i₁) of C, rows of
+// them, the last block fewer, and the columns J = [j₀, j₁) of one tile, cols of
+// them, the last tile fewer. It needs only the same rows of A and the same
+// columns of B:
 //
 //	c[I,J] = a[I,:]·b[:,J]
 //
@@ -338,16 +358,17 @@ func matmulParallelBy(c, a, b []float32, m, k, n, ldb, w int) {
 // worker, and its tiles share it among all: GPT-2's head in a cached step.
 //
 // Each cᵢⱼ is computed by matmulFastCols, so its terms come in the order
-// p = 0, 1, …, k−1, starting from 0, as in matmulNaive, whatever the tiles.
+// p = 0, 1, …, k−1, starting from 0, as in matmulNaive, whatever the blocks
+// and the tiles.
 //
-// Panics if w < 1. cols ≥ 1; this is not checked.
-func matmulParallelTiled(c, a, b []float32, m, k, n, ldb, w, cols int) {
-	blocks := (m + parallelRows - 1) / parallelRows
+// Panics if w < 1. rows ≥ 1 and cols ≥ 1; this is not checked.
+func matmulParallelTiled(c, a, b []float32, m, k, n, ldb, w, rows, cols int) {
+	blocks := (m + rows - 1) / rows
 	tiles := (n + cols - 1) / cols
 	parallelForBy(tiles*blocks, w, func(u int) {
 		j0 := u / blocks * cols
-		i0 := u % blocks * parallelRows
-		i1 := min(i0+parallelRows, m)
+		i0 := u % blocks * rows
+		i1 := min(i0+rows, m)
 		matmulFastCols(c[i0*n:i1*n], a[i0*k:i1*k], b, i1-i0, k, n, ldb, j0, min(j0+cols, n))
 	})
 }
@@ -363,7 +384,7 @@ const wholeBytes = 16 << 20
 
 // tileWidth is the width, in columns, of the tiles of a B past wholeBytes
 // (step 6b of tasks/10-gpt2.md): a multiple of 16, so that every tile but the
-// last is all blocks of matmulNEON's assembly. Of 64, 128, 256, 512 and 1024,
+// last is all blocks of the assembly, NEON's or AVX2's. Of 64, 128, 256, 512 and 1024,
 // 256 came within 3% of the fastest on every product of BenchmarkTiles: GPT-2's
 // head, whose tiles of 768 rows wanted them narrow, and a weight's gradient at
 // k = 8192, whose tall tiles wanted them wide. A tile's bytes are no rule: at
@@ -378,4 +399,31 @@ func tileCols(k, n int) int {
 		return tileWidth
 	}
 	return max(n, 1)
+}
+
+// checkAsm panics unless the buffers hold a product of m×k by k×n whose B has
+// its rows ldb apart, and unless 0 ≤ j0 ≤ j1 ≤ n: the lengths that
+// matmulNaive only states, len(a) = m·k, len(b) = span(k, n, ldb) and
+// len(c) = m·n, or at least those. The assembly kernels, matmulNEONCols and
+// matmulAVXCols, have no bounds checks of their own and call it first, so a
+// mistake panics, as a Go kernel's would, and does not write into memory that
+// is not c's.
+func checkAsm(c, a, b []float32, m, k, n, ldb, j0, j1 int) {
+	if len(a) < m*k || len(b) < span(k, n, ldb) || len(c) < m*n {
+		panic(fmt.Sprintf("tensor: buffers of %d, %d and %d elements for a product %d×%d×%d, B's rows %d apart",
+			len(a), len(b), len(c), m, k, n, ldb))
+	}
+	if j0 < 0 || j0 > j1 || j1 > n {
+		panic(fmt.Sprintf("tensor: the columns [%d, %d) of a product of %d", j0, j1, n))
+	}
+}
+
+// span returns how many elements a matrix of rows×cols, whose rows are ld
+// apart, takes from its first to its last, (rows−1)·ld + cols: a buffer's least
+// length for it. 0 if the matrix is empty.
+func span(rows, cols, ld int) int {
+	if rows == 0 || cols == 0 {
+		return 0
+	}
+	return (rows-1)*ld + cols
 }

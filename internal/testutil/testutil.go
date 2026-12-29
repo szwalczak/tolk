@@ -8,10 +8,9 @@
 // (gradcheck.go), a reader of CPU profiles, of all their samples or of those of
 // one label (pprof.go), the check that an op gives the same bits at any number
 // of workers (parallel.go), the noise floor of a model, from its weights nudged
-// by one ulp (floor.go, derivation 6 of tasks/10b-gpu.md), what the process has
-// used, its peak memory, its CPU time and the files it has open (process.go and
-// process_windows.go), and an exact fused multiply-add of float32s, with the
-// matrix product by it (fma.go). Only tests import it.
+// by one ulp (floor.go, derivation 6 of tasks/10b-gpu.md), and what the process
+// has used, its peak memory, its CPU time and the files it has open (process.go and
+// process_windows.go). Only tests import it.
 //
 // The plans are in tasks/03-bigram.md, in tasks/04-mlp.md for the
 // gradient check and OneHot, which moved here from the tests of bigram, and
@@ -31,8 +30,8 @@
 // step for a GPT with SwiGLU, and FloorFactor, which a cache that rolls
 // shares with the GPU's tests, and in tasks/12-finetune.md for Gzipped, from
 // the tests of testutil's profiles, chat and cmd/tokenize, and OASSTDir, and in
-// tasks/12b-cuda.md for GPURequired, FMA32, MatMulBy, NoSuchFile, Unreadable,
-// and CPUTime, from the tests of gpt.
+// tasks/12b-cuda.md for GPURequired, NoSuchFile, Unreadable, and CPUTime, from
+// the tests of gpt.
 package testutil
 
 import (
