@@ -15,7 +15,22 @@ import (
 // compile, fails t.
 func testContext(t testing.TB) *Context {
 	t.Helper()
-	c, err := New()
+	return contextOf(t, New)
+}
+
+// productContext is testContext for a test of the products alone: newOnce's
+// Context, whose device may have no other kernel, as CUDA's until step 6 of
+// tasks/12b-cuda.md, which New refuses.
+func productContext(t testing.TB) *Context {
+	t.Helper()
+	return contextOf(t, newOnce)
+}
+
+// contextOf returns open's Context, and skips or fails t as testContext
+// says.
+func contextOf(t testing.TB, open func() (*Context, error)) *Context {
+	t.Helper()
+	c, err := open()
 	if errors.Is(err, ErrNoDevice) {
 		testutil.GPURequired(t, err)
 		t.Skip(err)
@@ -66,6 +81,22 @@ func finish(t testing.TB, b *Batch, bs ...*testBuffer) time.Duration {
 		}
 	}
 	return end(t, b)
+}
+
+// warm runs batches of run back to back for d, before a test times a
+// kernel. A GPU sets its clock by its load, and a kernel timed without it ran
+// at whichever clock the GPU had come to. The T4 idles at 300 MHz, runs short
+// work at 585, reaches its boost of 1,590 for a moment, and holds about 1,200
+// under the product's load at its cap of 70 W; the tiled product did 67–70%
+// of the peak of the clock it ran at, at each of them (step 5 of
+// tasks/12b-cuda.md).
+func warm(t testing.TB, c *Context, d time.Duration, run func(b *Batch)) {
+	t.Helper()
+	for start := time.Now(); time.Since(start) < d; {
+		b := c.Begin()
+		run(b)
+		end(t, b)
+	}
 }
 
 // end ends the batch b, and fails t with its error.

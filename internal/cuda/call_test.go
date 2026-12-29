@@ -204,7 +204,7 @@ func TestOpen(t *testing.T) {
 	}
 	want := []string{
 		"cuInit", "cuDriverGetVersion", "nvrtcVersion", "cuDeviceGetCount", "cuDeviceGet", "cuDeviceGetName",
-		"cuDeviceGetAttribute", "cuDeviceGetAttribute", "cuDeviceGetAttribute",
+		"cuDeviceGetAttribute", "cuDeviceGetAttribute", "cuDeviceGetAttribute", "cuDeviceGetAttribute",
 		"cuDeviceGetAttribute", "cuDeviceGetAttribute", "cuDeviceGetAttribute",
 		"cuDeviceGetAttribute", "cuDeviceGetAttribute", "cuDeviceGetAttribute",
 		"nvrtcGetNumSupportedArchs", "nvrtcGetSupportedArchs",
@@ -215,7 +215,7 @@ func TestOpen(t *testing.T) {
 	}
 	maj, min := d.Arch()
 	drv, rtc := d.Versions()
-	lim := Limits{SMs: 40, Block: [3]int{1024, 1024, 64}, Grid: [3]int{1<<31 - 1, 65535, 65535}}
+	lim := Limits{SMs: 40, Warp: 32, Block: [3]int{1024, 1024, 64}, Grid: [3]int{1<<31 - 1, 65535, 65535}}
 	if d.Name() != "Tesla T4" || maj != 7 || min != 5 || drv != 13050 || rtc != 13050 || d.Limits() != lim {
 		t.Errorf("%q %d.%d, driver %d, NVRTC %d, %+v", d.Name(), maj, min, drv, rtc, d.Limits())
 	}
@@ -359,10 +359,10 @@ func TestKernel(t *testing.T) {
 	m, _ := d.Compile("k")
 	f.calls = nil
 	k, err := m.Kernel("k")
-	if err != nil || k.Name != "k" || k.MaxThreads != 1024 || k.Registers != 32 || !slices.Equal(k.Params, []int{8, 8, 16}) || k.fn == 0 {
+	if err != nil || k.Name != "k" || k.MaxThreads != 1024 || k.Registers != 32 || k.Local != 16 || !slices.Equal(k.Params, []int{8, 8, 16}) || k.fn == 0 {
 		t.Fatalf("%+v, %v", k, err)
 	}
-	want := []string{"cuCtxSetCurrent", "cuModuleGetFunction", "cuFuncGetAttribute", "cuFuncGetAttribute",
+	want := []string{"cuCtxSetCurrent", "cuModuleGetFunction", "cuFuncGetAttribute", "cuFuncGetAttribute", "cuFuncGetAttribute",
 		"cuFuncGetParamInfo", "cuFuncGetParamInfo", "cuFuncGetParamInfo", "cuFuncGetParamInfo"}
 	if !slices.Equal(f.calls, want) {
 		t.Errorf("calls %q, want %q", f.calls, want)

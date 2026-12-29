@@ -131,24 +131,30 @@ type matmulParams struct {
 // BLAS's GEMM. At k = 0 every sum is empty: C becomes β·C, or 0 at β = 0.
 // Gradients accumulate through β = 1, as Grad does on the CPU.
 //
-// The tiled kernel computes a tile of C a threadgroup, in 8×8 matrices
-// (step 4). It sums the k terms of an entry in an order of its own, each
-// product and each addition rounded once at most. Then it multiplies by α,
-// rounded, and adds β·c_ij by a fused multiply-add. So each entry lies
-// within derivation 5's bound of the exact product,
+// The tiled kernel computes a tile of C a block of threads: on Metal in 8×8
+// matrices (step 4), on CUDA from registers (derivation 7 of
+// tasks/12b-cuda.md). It sums the k terms of an entry in an order of its
+// own, each product and each addition rounded once at most. Then it
+// multiplies by α, rounded, and adds β·c_ij by a fused multiply-add. So each
+// entry lies within derivation 5's bound of the exact product,
 //
 //	γ_{k+2}·(|α|·Σ_p |op(A)_ip·op(B)_pj| + |β·c_ij|),  γ_n = n·u/(1 − n·u),  u = 2⁻²⁴
 //
 // and its bits depend only on its inputs and on k, never on the other
 // entries, m or n, so two runs agree (D6). The bound, as Higham's, assumes
-// no underflow: the GPU flushes a subnormal to zero (gpu.go), so where a
-// product or a partial sum falls below 2⁻¹²⁶, an entry may err by up to
-// 2⁻¹²⁶ a term more, and leave the CPU's bits.
+// no underflow. The M3 flushes a subnormal to zero (gpu.go), so where a
+// product or a partial sum falls below 2⁻¹²⁶ there, an entry may err by up
+// to 2⁻¹²⁶ a term more, and leave the CPU's bits. CUDA keeps subnormals, as
+// the CPU does (D11 of tasks/12b-cuda.md). On Metal a sum that is −0 comes
+// back +0 from the tiled kernel, which adds zeros past k at an edge
+// (TestMatMulSignedZero).
 //
 // The product runs at the batch's End, after the dispatches recorded before
 // it, whose writes it reads (D9). Nothing is recorded for a C with no entry.
 //
-// It panics, before Metal sees them (D2):
+// It panics, before the device sees them (D2), and on CUDA the batch panics
+// too at a grid past the card's, a C of more than 65,535 tiles down or more
+// than 65,535 matrices (cuda.Batch.Launch):
 //   - at a Mat with no buffer, a field below 0 or past 2³²−1, or a batch
 //     count below 1;
 //   - at a Mat with an entry past its buffer, or over more than 2³² float32s
@@ -248,31 +254,21 @@ func prepare(dst, a Mat, ta bool, bm Mat, tb bool, alpha, beta float32) (g gemm,
 		args: [4]argument{arg(a, sa), arg(bm, sb), rangeOf(dst.Buf, 4*dst.Off, 4*sc), constants(p)}}, true
 }
 
-// tile is the shape of the tiled kernel (derivation 4): a threadgroup
-// computes a BM×BN tile of C, BK of k at a time, with WM×WN SIMD groups,
-// each of which computes (BM/WM)×(BN/WN) of the tile in 8×8 matrices.
-type tile struct{ BM, BN, BK, WM, WN int }
-
-// name is the tiled kernel's name at t in the library:
-// matmul_BMxBNxBK_WMxWN.
-func (t tile) name() string {
-	return fmt.Sprintf("matmul_%dx%dx%d_%dx%d", t.BM, t.BN, t.BK, t.WM, t.WN)
+// tile is the shape of a device's tiled kernel: a block of threads (a
+// threadgroup on Metal) computes a BM×BN tile of C, BK of k at a time
+// (derivation 4 of tasks/10b-gpu.md, derivation 7 of tasks/12b-cuda.md).
+// Each device has its kind: metalTile computes in 8×8 matrices of SIMD
+// groups, and cudaTile TM×TN entries a thread, from registers.
+type tile interface {
+	size() (bm, bn int) // BM×BN, the tile of C
+	threads() int       // a block's
+	name() string       // the kernel's in its library: matmul_BMxBNxBK_…
+	instance() string   // the source that instantiates the kernel's template at the tile, after the product's
 }
-
-// instance is the MSL that instantiates matmul_tiled's template at t under
-// t's name, which the source compiled by the library must end with.
-func (t tile) instance() string {
-	args := fmt.Sprintf("%d, %d, %d, %d, %d", t.BM, t.BN, t.BK, t.WM, t.WN)
-	return fmt.Sprintf("template [[host_name(%q)]] [[kernel]] decltype(matmul_tiled<%s>) matmul_tiled<%s>;\n",
-		t.name(), args, args)
-}
-
-// threads is the threadgroup's: 32 for each SIMD group.
-func (t tile) threads() int { return 32 * t.WM * t.WN }
 
 // tiled is the tiled kernel at one tile: a pipeline for each pair of
-// transposes, chosen by the function constants TA and TB (step 4), each
-// with its operands as they are and rounded to bf16, by BF16 (D12 of
+// transposes, chosen by the constants TA and TB (step 4), each with its
+// operands as they are and rounded to bf16, by BF16 (D12 of
 // tasks/11-modern.md).
 type tiled struct {
 	tile
@@ -280,9 +276,9 @@ type tiled struct {
 }
 
 // newTiled makes the tiled kernel's pipelines at t from lib, whose source
-// ends with t's instance. An error is Pipeline's, for a tile that lib has no
-// instance of, or Metal's, for one that needs more threadgroup memory than a
-// threadgroup has, or newTiled's own, for one of more threads than a
+// ends with t's instance. An error is the library's, for a tile that lib has
+// no instance of, or the device's, for one that needs more of a block's
+// memory than a block has, or newTiled's own, for one of more threads than a
 // pipeline of it may run. It keeps no pipeline then.
 func newTiled(lib library, t tile) (*tiled, error) {
 	k := &tiled{tile: t}
@@ -295,7 +291,7 @@ func newTiled(lib library, t tile) (*tiled, error) {
 		k.pipes[i] = p
 		if p.MaxThreads() < t.threads() {
 			k.release()
-			return nil, fmt.Errorf("gpu: %s runs %d threads a threadgroup, and its pipeline at most %d",
+			return nil, fmt.Errorf("gpu: %s runs %d threads a block, and its pipeline at most %d",
 				t.name(), t.threads(), p.MaxThreads())
 		}
 	}
@@ -311,11 +307,12 @@ func (k *tiled) release() {
 	}
 }
 
-// matmul is MatMul by k, or MatMulBF16 with bf16: a threadgroup of
-// k.threads() for each tile of C and each of its matrices.
+// matmul is MatMul by k, or MatMulBF16 with bf16: a block of k.threads() for
+// each tile of C and each of its matrices.
 func (k *tiled) matmul(b *Batch, dst, a Mat, ta bool, bm Mat, tb bool, alpha, beta float32, bf16 bool) {
 	if g, ok := prepare(dst, a, ta, bm, tb, alpha, beta); ok {
-		b.dispatch(k.pipes[flag(ta)+2*flag(tb)+4*flag(bf16)], [3]int{ceilDiv(g.n, k.BN), ceilDiv(g.m, k.BM), g.batch},
+		rows, cols := k.size()
+		b.dispatch(k.pipes[flag(ta)+2*flag(tb)+4*flag(bf16)], [3]int{ceilDiv(g.n, cols), ceilDiv(g.m, rows), g.batch},
 			[3]int{k.threads(), 1, 1}, g.args[:]...)
 	}
 }

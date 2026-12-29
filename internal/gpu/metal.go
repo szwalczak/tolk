@@ -42,11 +42,41 @@ func (d metalDevice) newMemory(bytes int) memory {
 }
 
 func (d metalDevice) kernels() (library, tile, error) {
-	lib, err := d.Compile(matmulSrc + opsSrc + sumsSrc + rowsSrc + theTile.instance())
+	lib, err := d.Compile(matmulSrc + opsSrc + sumsSrc + rowsSrc + theMetalTile.instance())
 	if err != nil {
-		return nil, tile{}, err
+		return nil, nil, err
 	}
-	return metalLibrary{lib}, theTile, nil
+	return metalLibrary{lib}, theMetalTile, nil
+}
+
+// theMetalTile is the tiled kernel's shape on Metal, chosen by step 4's
+// sweep of tiles (TestTileSweep): tiles of 32×32 of C, BK = 16, and 2 SIMD
+// groups of 16×32 each. It was the fastest of 114 at a step of M, at a
+// window of GPT-2 and at 2048³.
+var theMetalTile = metalTile{BM: 32, BN: 32, BK: 16, WM: 2, WN: 1}
+
+// metalTile is the tile of matmul.metal's kernel (derivation 4 of
+// tasks/10b-gpu.md): a threadgroup computes a BM×BN tile of C, BK of k at a
+// time, with WM×WN SIMD groups, each of which computes (BM/WM)×(BN/WN) of
+// the tile in 8×8 matrices.
+type metalTile struct{ BM, BN, BK, WM, WN int }
+
+func (t metalTile) size() (bm, bn int) { return t.BM, t.BN }
+
+// threads is the threadgroup's: 32 for each SIMD group.
+func (t metalTile) threads() int { return 32 * t.WM * t.WN }
+
+// name is matmul_BMxBNxBK_WMxWN.
+func (t metalTile) name() string {
+	return fmt.Sprintf("matmul_%dx%dx%d_%dx%d", t.BM, t.BN, t.BK, t.WM, t.WN)
+}
+
+// instance is the MSL that instantiates matmul_tiled's template at t under
+// t's name. Its variants are function constants, which the pipeline sets.
+func (t metalTile) instance() string {
+	args := fmt.Sprintf("%d, %d, %d, %d, %d", t.BM, t.BN, t.BK, t.WM, t.WN)
+	return fmt.Sprintf("template [[host_name(%q)]] [[kernel]] decltype(matmul_tiled<%s>) matmul_tiled<%s>;\n",
+		t.name(), args, args)
 }
 
 func (d metalDevice) begin() work { return &metalWork{Batch: d.Begin()} }

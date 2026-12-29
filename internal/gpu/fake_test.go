@@ -22,6 +22,7 @@ type fakeDevice struct {
 	width, threads int    // of every pipeline
 	noKernels      error  // kernels' error, if any
 	noPipeline     string // the kernel that the library lacks, if any
+	productsOnly   bool   // the library has the products alone, as CUDA's before step 6 (errLater)
 	fails          error  // the error of every batch, if any
 
 	copies     []string       // each copy of its batches: "up", "zero" or "down", and its float32s
@@ -51,10 +52,10 @@ func (d *fakeDevice) newMemory(bytes int) memory {
 
 func (d *fakeDevice) kernels() (library, tile, error) {
 	if d.noKernels != nil {
-		return nil, tile{}, d.noKernels
+		return nil, nil, d.noKernels
 	}
 	d.held++
-	return fakeLibrary{d}, theTile, nil
+	return fakeLibrary{d}, theMetalTile, nil
 }
 
 type fakeMemory struct {
@@ -71,6 +72,9 @@ type fakeLibrary struct{ d *fakeDevice }
 func (l fakeLibrary) pipeline(name string, _ ...uint32) (pipeline, error) {
 	if name == l.d.noPipeline {
 		return nil, errors.New("no kernel " + name)
+	}
+	if _, op := new(ops).pipes()[name]; op && l.d.productsOnly {
+		return nil, errLater
 	}
 	return fakePipeline{name, l.d.width, l.d.threads}, nil
 }
@@ -121,7 +125,7 @@ func TestOpenErrors(t *testing.T) {
 		{"none", "", func(*fakeDevice) {}},
 		{"no source", "line 7", func(d *fakeDevice) { d.noKernels = errors.New("line 7") }},
 		{"no plain product", "no kernel matmul_plain", func(d *fakeDevice) { d.noPipeline = "matmul_plain" }},
-		{"no tiled product", "no kernel " + theTile.name(), func(d *fakeDevice) { d.noPipeline = theTile.name() }},
+		{"no tiled product", "no kernel " + theMetalTile.name(), func(d *fakeDevice) { d.noPipeline = theMetalTile.name() }},
 		{"no kernel of an op", "no kernel softmax_backward", func(d *fakeDevice) { d.noPipeline = "softmax_backward" }},
 		{"few threads", "at most 255 in SIMD groups of 32", func(d *fakeDevice) { d.threads = group - 1 }},
 		{"narrow", "at most 1024 in SIMD groups of 16", func(d *fakeDevice) { d.width = 16 }},
@@ -139,6 +143,39 @@ func TestOpenErrors(t *testing.T) {
 		if d.held != 0 {
 			t.Errorf("%s: %d libraries not released", tt.name, d.held)
 		}
+	}
+}
+
+// TestProductsOnly: a device whose library has the products alone, as CUDA's
+// until step 6 of tasks/12b-cuda.md, gives open a Context with both
+// products and no kernel of ops, and its library released; whole refuses
+// it, by ErrNoDevice with the device's name, and passes a whole Context and
+// an error as they are.
+func TestProductsOnly(t *testing.T) {
+	d := newFake()
+	d.productsOnly = true
+	c := fakeContext(t, d)
+	if c.plain == nil || c.tiled == nil || slices.ContainsFunc(c.tiled.pipes[:], func(p pipeline) bool { return p == nil }) {
+		t.Errorf("the products' pipelines: %v and %v", c.plain, c.tiled)
+	}
+	for name, p := range c.pipes() {
+		if *p != nil {
+			t.Errorf("%s: %v, want no pipeline", name, *p)
+		}
+	}
+	if d.held != 0 {
+		t.Errorf("%d libraries not released", d.held)
+	}
+	if got, err := whole(c, nil); got != nil || !errors.Is(err, ErrNoDevice) || !strings.Contains(err.Error(), "fake has the product's kernels alone") {
+		t.Errorf("whole of the products alone = %v, %v; want ErrNoDevice", got, err)
+	}
+	all := fakeContext(t, newFake())
+	if got, err := whole(all, nil); got != all || err != nil {
+		t.Errorf("whole of every kernel = %v, %v; want the Context", got, err)
+	}
+	failed := errors.New("no source")
+	if got, err := whole(nil, failed); got != nil || err != failed {
+		t.Errorf("whole of an error = %v, %v; want the error", got, err)
 	}
 }
 
@@ -274,7 +311,7 @@ func TestDispatchRanges(t *testing.T) {
 	all := rangeOf(buf, 0, 4000)
 	for i, want := range []fakeDispatch{
 		{"add", [3]int{2, 1, 1}, [3]int{256, 1, 1}, []argument{rangeOf(buf, 28, 1200), rangeOf(buf, 1400, 1200), rangeOf(buf, 2800, 1200)}},
-		{theTile.name(), [3]int{1, 1, 2}, [3]int{64, 1, 1}, []argument{rangeOf(buf, 20, 4*53), rangeOf(buf, 400, 48), rangeOf(buf, 3600, 32)}},
+		{theMetalTile.name(), [3]int{1, 1, 2}, [3]int{64, 1, 1}, []argument{rangeOf(buf, 20, 4*53), rangeOf(buf, 400, 48), rangeOf(buf, 3600, 32)}},
 		{"col_sums", [3]int{2, 1, 1}, [3]int{32, 1, 1}, []argument{all, all, all}},
 	} {
 		got := d.dispatches[i]

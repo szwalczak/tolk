@@ -28,7 +28,7 @@ import (
 //   - at α = 1 and β = 0, every C is tensor.MatMul's of the rounded operands,
 //     the CPU's rounded product (TestMatMulIsCPU's products).
 func TestMatMulBF16(t *testing.T) {
-	c := testContext(t)
+	c := productContext(t)
 	var cpu []product
 	for _, p := range shapeProducts() {
 		p.alpha, p.beta = 1, 0
@@ -110,7 +110,7 @@ func TestMatMulBF16(t *testing.T) {
 // entry is bf(a)·1, exact: RoundBF16's bits, or a NaN for a NaN. No
 // subnormal: the GPU's arithmetic flushes those, whatever the rounding.
 func TestMatMulBF16Special(t *testing.T) {
-	c := testContext(t)
+	c := productContext(t)
 	bits := []uint32{
 		0x3F808000, 0xBF808000, // ±(1 + 2⁻⁸), a tie: to ±1, the even neighbor
 		0x3F818000, 0xBF818000, // a tie between 0x3F81 and 0x3F82: to the even, up

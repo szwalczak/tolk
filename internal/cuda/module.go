@@ -17,12 +17,14 @@ type Module struct {
 // Kernel is a function of a module, ready to launch, with what the driver
 // says of it: the most threads of a block (cuFuncGetAttribute, which the
 // registers it needs may lower below the card's), its registers a thread,
-// and the size in bytes of each of its parameters, in order
-// (cuFuncGetParamInfo, D11).
+// its local memory a thread in bytes, where the compiler keeps what it could
+// not keep in registers (spills, and arrays indexed at run time), and the
+// size in bytes of each of its parameters, in order (cuFuncGetParamInfo,
+// D11).
 type Kernel struct {
-	Name                  string
-	MaxThreads, Registers int
-	Params                []int
+	Name                         string
+	MaxThreads, Registers, Local int
+	Params                       []int
 
 	mod *Module
 	fn  uintptr // the CUfunction
@@ -31,6 +33,7 @@ type Kernel struct {
 // The CUfunction_attributes that Kernel reads, from cuda.h.
 const (
 	funcMaxThreads = 0
+	funcLocalBytes = 3
 	funcNumRegs    = 4
 )
 
@@ -161,10 +164,11 @@ func (m *Module) Kernel(name string) (*Kernel, error) {
 			return err
 		}
 		s := steps{f: d.fn}
-		threads, regs := new(int32), new(int32)
+		threads, regs, local := new(int32), new(int32), new(int32)
 		s.do(cuFuncGetAttribute, addr(&pin, threads), funcMaxThreads, *fn)
 		s.do(cuFuncGetAttribute, addr(&pin, regs), funcNumRegs, *fn)
-		k.MaxThreads, k.Registers = int(*threads), int(*regs)
+		s.do(cuFuncGetAttribute, addr(&pin, local), funcLocalBytes, *fn)
+		k.MaxThreads, k.Registers, k.Local = int(*threads), int(*regs), int(*local)
 		for i := 0; s.err == nil; i++ {
 			off, size := new(uintptr), new(uintptr)
 			if err := d.fn.do(cuFuncGetParamInfo, *fn, uintptr(i), addr(&pin, off), addr(&pin, size)); err != nil {

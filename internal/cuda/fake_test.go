@@ -125,7 +125,7 @@ func peekString(p uintptr) string {
 }
 
 // deviceAttrs are the T4's answers to cuDeviceGetAttribute.
-var deviceAttrs = map[uintptr]int32{2: 1024, 3: 1024, 4: 64, 5: 1<<31 - 1, 6: 65535, 7: 65535, 16: 40, 75: 7, 76: 5}
+var deviceAttrs = map[uintptr]int32{2: 1024, 3: 1024, 4: 64, 5: 1<<31 - 1, 6: 65535, 7: 65535, 10: 32, 16: 40, 75: 7, 76: 5}
 
 // call is the fake's C function at fn.
 func (f *fake) call(fn uintptr, a ...uintptr) uintptr {
@@ -183,7 +183,7 @@ func (f *fake) call(fn uintptr, a ...uintptr) uintptr {
 	case "nvrtcGetCUBINSize", "nvrtcGetPTXSize":
 		poke(a[1], uintptr(4))
 	case "cuFuncGetAttribute":
-		poke(a[0], map[uintptr]int32{0: 1024, 4: 32}[a[1]]) // cuda.h's MAX_THREADS_PER_BLOCK and NUM_REGS
+		poke(a[0], map[uintptr]int32{0: 1024, 3: 16, 4: 32}[a[1]]) // cuda.h's MAX_THREADS_PER_BLOCK, LOCAL_SIZE_BYTES and NUM_REGS
 	case "cuFuncGetParamInfo":
 		if int(a[1]) >= len(f.params) {
 			return cudaErrorInvalidValue

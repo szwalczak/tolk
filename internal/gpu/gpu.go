@@ -6,13 +6,16 @@
 //   - This file: the Context, which holds the device and the package's
 //     kernels, compiled once a process (D5).
 //   - device.go: the seam between the package and a GPU, its Buffers and its
-//     Batches, whose copies are explicit (D8 of tasks/12b-cuda.md); and
-//     metal.go, Metal behind it.
-//   - matmul.go and matmul.metal: one general matrix product, which serves
-//     every product of the model (D10, derivation 7), by a tiled kernel in
-//     8×8 matrices at the tile of step 4's sweep, with step 3's plain one
-//     kept as its reference; and the same with its operands rounded to bf16
-//     as they load (MatMulBF16, step 10 of tasks/11-modern.md).
+//     Batches, whose copies are explicit (D8 of tasks/12b-cuda.md); metal.go,
+//     Metal behind it, and cuda.go, an NVIDIA card through internal/cuda
+//     (step 5 there).
+//   - matmul.go, matmul.metal and matmul.cu: one general matrix product,
+//     which serves every product of the model (D10, derivation 7), by a
+//     tiled kernel at the tile of a sweep, in 8×8 matrices on Metal (step 4)
+//     and from registers on CUDA (derivation 7 of tasks/12b-cuda.md), with
+//     step 3's plain one kept as its reference; and the same with its
+//     operands rounded to bf16 as they load (MatMulBF16, step 10 of
+//     tasks/11-modern.md).
 //   - check.go: the checks of the other kernels' operands (step 5).
 //   - ops.go and ops.metal: the ops of one entry at a time: the residual
 //     add, the bias, GELU, the embedding and the gather of chosen rows; and
@@ -43,22 +46,26 @@
 //
 // The M3's GPU flushes a subnormal float32 to zero, as an operand and as a
 // result of its arithmetic, where the CPU keeps it (TestSubnormals). So a
-// kernel whose contract gives the CPU's bits gives them where no subnormal
-// arises, below 2⁻¹²⁶, except the column sums and the gather, which work on
-// the bits themselves.
+// kernel whose contract gives the CPU's bits gives them there where no
+// subnormal arises, below 2⁻¹²⁶, except the column sums and the gather,
+// which work on the bits themselves. CUDA keeps subnormals (D11 of
+// tasks/12b-cuda.md).
 //
-// It reaches the GPU through internal/metal and knows nothing of
-// Objective-C, and only metal.go names Metal. Neither gpt nor nn nor tensor
-// imports it.
+// It reaches the GPU through internal/metal or internal/cuda, and knows
+// nothing of Objective-C or of the driver's calls: only metal.go names Metal,
+// and only cuda.go CUDA. Neither gpt nor nn nor tensor imports it.
 package gpu
 
 import (
 	_ "embed"
+	"errors"
 	"fmt"
 	"sync"
 )
 
-// The MSL of the package's kernels, compiled into one library.
+// The MSL of the package's kernels, compiled into one library, and their
+// CUDA C, into one module: the product's alone until step 6 of
+// tasks/12b-cuda.md.
 var (
 	//go:embed matmul.metal
 	matmulSrc string
@@ -68,6 +75,8 @@ var (
 	sumsSrc string
 	//go:embed rows.metal
 	rowsSrc string
+	//go:embed matmul.cu
+	matmulCU string
 )
 
 // Context is the GPU and the package's kernels, ready to run. New makes one
@@ -76,7 +85,7 @@ var (
 type Context struct {
 	dev   device
 	plain pipeline // matmul_plain: one entry of C a thread (step 3)
-	tiled *tiled   // matmul_tiled at the tile of the sweep (step 4)
+	tiled *tiled   // matmul_tiled at the device's tile of its sweep (step 4)
 	ops            // the other kernels of a step (step 5)
 }
 
@@ -108,28 +117,46 @@ func (o *ops) pipes() map[string]*pipeline {
 // kernels' lanes assume.
 const group = 256
 
-// theTile is the tiled kernel's shape, chosen by step 4's sweep of tiles
-// (TestTileSweep): tiles of 32×32 of C, BK = 16, and 2 SIMD groups of 16×32
-// each. It was the fastest of 114 at a step of M, at a window of GPT-2 and
-// at 2048³.
-var theTile = tile{BM: 32, BN: 32, BK: 16, WM: 2, WN: 1}
+// New returns the Context of the system's GPU, Metal where there is Metal
+// and else card 0 of CUDA (D8 of tasks/12b-cuda.md), with the package's
+// kernels compiled from their embedded source, once a process (D5). Its
+// error is ErrNoDevice where this build reaches no GPU (D3), with each
+// device's reason, with which tests skip, or the device's error at the
+// kernels. A device that has the products alone is ErrNoDevice too (whole).
+func New() (*Context, error) { return whole(newOnce()) }
 
-// New returns the Context of the system's GPU, with the package's kernels
-// compiled from their embedded source, once a process (D5). Its error is
-// ErrNoDevice where this build reaches no GPU (D3), with which tests skip, or
-// the device's error at the kernels.
-func New() (*Context, error) { return newOnce() }
-
+// newOnce is New's Context, made once a process, which may have the products
+// alone: the tests of the products take it as it is.
 var newOnce = sync.OnceValues(func() (*Context, error) {
 	dev, err := openMetal()
+	if errors.Is(err, ErrNoDevice) {
+		dev, err = openCUDA(err)
+	}
 	if err != nil {
 		return nil, err
 	}
 	return open(dev)
 })
 
+// whole returns c, or ErrNoDevice for a Context without the kernels of ops:
+// CUDA's has the products alone until step 6 of tasks/12b-cuda.md, so that
+// the model, and the tests of every package above, do without it until then.
+func whole(c *Context, err error) (*Context, error) {
+	if err != nil {
+		return nil, err
+	}
+	for _, p := range c.pipes() {
+		if *p == nil {
+			return nil, fmt.Errorf("%w: %s has the product's kernels alone, and the CUDA C of the others is step 6's (tasks/12b-cuda.md)",
+				ErrNoDevice, c.Device())
+		}
+	}
+	return c, nil
+}
+
 // open makes the Context of dev: the library, and a pipeline of each kernel.
 // A pipeline does not need its library once made, so the library is released.
+// A kernel of ops whose source the device lacks (errLater) is left nil.
 func open(dev device) (*Context, error) {
 	lib, t, err := dev.kernels()
 	if err != nil {
@@ -144,7 +171,10 @@ func open(dev device) (*Context, error) {
 		return nil, err
 	}
 	for name, p := range c.pipes() {
-		if *p, err = lib.pipeline(name); err != nil {
+		if *p, err = lib.pipeline(name); errors.Is(err, errLater) {
+			continue
+		}
+		if err != nil {
 			return nil, err
 		}
 		if (*p).MaxThreads() < group || (*p).Width() != 32 {

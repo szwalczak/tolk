@@ -181,10 +181,12 @@ func TestStepperMicro(t *testing.T) {
 // pipeline, and the products in two kinds, attention's, which run by window
 // and head through the two batch indices (D10), and the others, the
 // Linears' and the head's, which run whole. A pass of one window and one
-// head would count attention's products among the others.
+// head would count attention's products among the others. A product's
+// pipeline is the tiled kernel's, matmul_ and the device's tile: a pass never
+// runs the plain one.
 func kindOf(name string, groups [3]int) string {
 	switch {
-	case name != theTile.name():
+	case !strings.HasPrefix(name, "matmul_"):
 		return name
 	case groups[2] > 1:
 		return "products of attention"

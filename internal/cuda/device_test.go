@@ -87,9 +87,9 @@ func TestDevice(t *testing.T) {
 	drv, rtc := d.Versions()
 	free, total := d.Memory()
 	lim := d.Limits()
-	t.Logf("%s, compute capability %d.%d, %d SMs, blocks %v, grids %v", d.Name(), maj, min, lim.SMs, lim.Block, lim.Grid)
+	t.Logf("%s, compute capability %d.%d, %d SMs, warps of %d, blocks %v, grids %v", d.Name(), maj, min, lim.SMs, lim.Warp, lim.Block, lim.Grid)
 	t.Logf("driver %d, NVRTC %d, which compiles a CUBIN for %v; %.0f of %.0f MiB free", drv, rtc, d.archs, float64(free)/(1<<20), float64(total)/(1<<20))
-	if d.Name() == "" || maj < 1 || min < 0 || lim.SMs < 1 || min3(lim.Block) < 1 || min3(lim.Grid) < 1 {
+	if d.Name() == "" || maj < 1 || min < 0 || lim.SMs < 1 || lim.Warp < 1 || min3(lim.Block) < 1 || min3(lim.Grid) < 1 {
 		t.Errorf("%q %d.%d %+v", d.Name(), maj, min, lim)
 	}
 	if !(0 < free && free <= total) {
@@ -146,8 +146,8 @@ func TestCompileError(t *testing.T) {
 func TestKernelParams(t *testing.T) {
 	for name, want := range map[string]string{"add": "[8 8 8 4]", "inc": "[8]", "fill": "[8 4 4]", "nop": "[]"} {
 		k := kernel(t, name)
-		t.Logf("%s: %d threads, %d registers, parameters %v", name, k.MaxThreads, k.Registers, k.Params)
-		if fmt.Sprint(k.Params) != want || k.MaxThreads < 32 || k.Registers < 1 && name != "nop" {
+		t.Logf("%s: %d threads, %d registers, %d bytes of local memory, parameters %v", name, k.MaxThreads, k.Registers, k.Local, k.Params)
+		if fmt.Sprint(k.Params) != want || k.MaxThreads < 32 || k.Registers < 1 && name != "nop" || k.Local != 0 {
 			t.Errorf("%s: %+v, want parameters %s", name, k, want)
 		}
 	}

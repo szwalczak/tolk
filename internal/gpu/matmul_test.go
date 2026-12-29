@@ -368,7 +368,7 @@ func attentionProducts() []product {
 // TestMatMul: MatMul's table, on the tiled kernel and on the plain one of
 // step 3, unchanged (productTable).
 func TestMatMul(t *testing.T) {
-	c := testContext(t)
+	c := productContext(t)
 	for _, k := range kernels(c) {
 		t.Run(k.name, func(t *testing.T) { productTable(t, c, k.mul) })
 	}
@@ -398,13 +398,15 @@ func productTable(t *testing.T, c *Context, mul mulFunc) {
 // CPU's to the bit, at every shape of sizes and each pair of transposes,
 // op(A) and op(B) copied for the CPU.
 //   - The plain kernel sums by its loop over p, in order.
-//   - The tiled kernel takes BK of k at a time, in order, and 8 of them at a
-//     time in simdgroup_multiply_accumulate. On the M3 that adds the 8 terms
-//     of each entry to the accumulator in order, by fused multiply-adds:
-//     Metal does not promise it, and this test measures it (step 4's
-//     Results). The zeros past k at an edge add nothing.
+//   - The tiled kernel takes BK of k at a time, in order. On Metal it takes 8
+//     of them at a time in simdgroup_multiply_accumulate. On the M3 that adds
+//     the 8 terms of each entry to the accumulator in order, by fused
+//     multiply-adds: Metal does not promise it, and this test measures it
+//     (step 4's Results). The zeros past k at an edge add nothing but to a
+//     sum of −0 (TestMatMulSignedZero). On CUDA each thread adds its terms
+//     by fmaf, and stops at k (derivation 7 of tasks/12b-cuda.md).
 func TestMatMulIsCPU(t *testing.T) {
-	c := testContext(t)
+	c := productContext(t)
 	var ps []product
 	for _, p := range shapeProducts() {
 		p.alpha, p.beta = 1, 0
@@ -442,6 +444,42 @@ func isCPU(t *testing.T, c *Context, mul mulFunc, ps []product) {
 	}
 }
 
+// TestMatMulSignedZero: a sum whose every term rounds to −0, −2⁻⁸⁰·2⁻⁸⁰, is
+// −0 by the CPU's fused order, and by the plain kernel, at k = 1, 2, 9 and 17.
+// The tiled kernel gives it on CUDA, which stops at k (matmul.cu). On Metal it
+// gives +0: its 8×8 matrices add the zeros past k at an edge, and
+// fma(0, 0, −0) is +0. Each device's own behavior is asserted, as
+// TestSubnormals asserts it.
+func TestMatMulSignedZero(t *testing.T) {
+	c := productContext(t)
+	_, metal := c.dev.(metalDevice)
+	for _, k := range []int{1, 2, 9, 17} {
+		a, b := tensor.New(1, k), tensor.New(k, 1)
+		for q := range k {
+			a.Data[q], b.Data[q] = -0x1p-80, 0x1p-80
+		}
+		cpu := math.Float32bits(tensor.MatMul(a, b).Data[0])
+		if cpu != 0x80000000 {
+			t.Fatalf("k = %d: the CPU's sum is %#x, want −0", k, cpu)
+		}
+		for _, kr := range kernels(c) {
+			buf := newTestBuffer(t, c, 2*k+1)
+			copy(buf.host, a.Data)
+			copy(buf.host[k:], b.Data)
+			batch := begin(c, buf)
+			kr.mul(batch, Dense(buf.buf, 2*k, 1, 1), Dense(buf.buf, 0, 1, k), false, Dense(buf.buf, k, k, 1), false, 1, 0)
+			finish(t, batch, buf)
+			want := cpu
+			if metal && kr.name == "tiled" {
+				want = 0
+			}
+			if got := buf.u[2*k]; got != want {
+				t.Errorf("%s on %s, k = %d: %#x, want %#x", kr.name, c.Device(), k, got, want)
+			}
+		}
+	}
+}
+
 // TestMatMulChecks: each rule of MatMul's contract panics before anything is
 // recorded (D2), and products at the edges of the rules pass. The products
 // that pass lie in one buffer of 100 float32s: A 2×3 at 0, B 3×4 at 6 and C
@@ -449,7 +487,7 @@ func isCPU(t *testing.T, c *Context, mul mulFunc, ps []product) {
 // a batch's or a 1×1's first entry, as well as at its rows. A Mat with no
 // entry spans nothing, even with rows wider than their entries.
 func TestMatMulChecks(t *testing.T) {
-	c := testContext(t)
+	c := productContext(t)
 	buf, other := newTestBuffer(t, c, 100).buf, newTestBuffer(t, c, 100).buf
 	a, bm, dst := Dense(buf, 0, 2, 3), Dense(buf, 6, 3, 4), Dense(buf, 18, 2, 4)
 	with := func(m Mat, f func(*Mat)) Mat { f(&m); return m }
@@ -631,7 +669,7 @@ func (p benchProduct) operands(b testing.TB, c *Context, fill func(i int) float3
 //
 //	go test -run '^$' -bench MatMul ./internal/gpu
 func BenchmarkMatMul(b *testing.B) {
-	c := testContext(b)
+	c := productContext(b)
 	for _, k := range kernels(c) {
 		b.Run(k.name, func(b *testing.B) {
 			for _, p := range benchProducts {

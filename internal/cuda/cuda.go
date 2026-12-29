@@ -58,9 +58,12 @@ type Device struct {
 }
 
 // Limits are the card's bounds on a launch, which Launch checks before the
-// driver sees them, and its count of multiprocessors.
+// driver sees them, its count of multiprocessors, and the threads of a warp,
+// which run in lockstep as a SIMD group does on Metal: 32 on every card so far,
+// which internal/gpu's kernels of a row a warp assume and check.
 type Limits struct {
 	SMs   int    // its streaming multiprocessors
+	Warp  int    // the threads of a warp
 	Block [3]int // the most threads of a block in x, y and z
 	Grid  [3]int // the most blocks of a grid in x, y and z
 }
@@ -69,6 +72,7 @@ type Limits struct {
 const (
 	attrMaxBlockDimX   = 2 // then Y and Z
 	attrMaxGridDimX    = 5 // then Y and Z
+	attrWarpSize       = 10
 	attrSMs            = 16
 	attrComputeMajor   = 75
 	attrComputeMinor   = 76
@@ -123,6 +127,7 @@ func open(getenv func(string) string) (*Device, error) {
 		return int(*v)
 	}
 	d.major, d.minor, d.limits.SMs = attr(attrComputeMajor), attr(attrComputeMinor), attr(attrSMs)
+	d.limits.Warp = attr(attrWarpSize)
 	for i := range 3 {
 		d.limits.Block[i], d.limits.Grid[i] = attr(attrMaxBlockDimX+i), attr(attrMaxGridDimX+i)
 	}
