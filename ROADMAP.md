@@ -136,7 +136,7 @@ byte, phase 8's M at 0.79) and conversation, which GPT-2 has none of.
 | 10b | The GPU, through Metal *(side phase)*  | Training and evaluation on the M3's GPU, no cgo   | ✅      |
 | 11 | Modern improvements *(optional)*       | RoPE, RMSNorm, SwiGLU, mini scaling laws           | ✅      |
 | 12 | Fine-tuning                            | SFT, chat format                                   | ✅      |
-| 12b | CUDA on Windows *(side phase)*        | Phase 10b's GPU work on an NVIDIA card, no cgo     | 🟨      |
+| 12b | CUDA on Windows *(side phase)*        | Phase 10b's GPU work on an NVIDIA card, no cgo     | ✅      |
 | 12c | The optimizer along the symmetries *(research side phase)* | What AdamW does where the loss cannot see; a horizontal AdamW | ✅ |
 | 13 | Conversation                           | Turns with the fine-tuned model, in the studio     | ⬜      |
 | 14 | A conversation on the desktop          | A panel in macOS's menu bar: WebKit, no cgo        | ⬜      |
@@ -1201,6 +1201,32 @@ Plan: `tasks/12b-cuda.md` (written 2026-12-03): step 1 splits `internal/gpu` on 
 steps 2 and 3 bring Windows's CPU and the AVX2 kernel, steps 4 to 8 bring CUDA, and step 9 wraps
 up.
 
+> Measured in phase 12b (2026-12-28 to 30, on AWS's g4dn.xlarge: Windows Server 2025, two cores
+> of a Xeon 8259CL, an NVIDIA T4):
+> - **The CPU on Windows.** Go's kernel reaches 1–2% of a core there, and Go does not fuse
+>   x·y + z on amd64, so its bits are not arm64's. Our AVX2 and FMA kernel gives arm64's bits of
+>   the product, and 67 GFLOPS a core at 1024³, 72% of its measured peak.
+> - **The card from Go without cgo.** `nvcuda.dll` and NVRTC are loaded by absolute paths, and
+>   every call goes through `SyscallN`. The card's roofline: 7.90–7.96 TFLOPS at its 70 W cap,
+>   228 GB/s with ECC on. Copies over its ×8 link run at 6.3–6.6 GB/s page-locked and 4.0–4.8
+>   pageable. A launch costs 12.6–20.4 µs of the CPU, and under MCDM the card waits for each.
+> - **The tiled product** reaches 4.2 TFLOPS at 2048³ under load, 53% of the peak, without tensor
+>   cores. Every other kernel gives the CPU's bits or lies within its bound, subnormals kept.
+> - **GPT-2 on the card:** the post's greedy text, and LAMBADA's 1,678 correct and 40.0554 with no
+>   passage turned. Val runs at 3,242 ids a second, 1.38 times the M3, once one upload of the
+>   weights serves a whole evaluation.
+> - **A training step runs at 0.84–0.91 of the M3's GPU.** The pass is 1.2–1.5 times faster on
+>   the card, copies included (11–19% of it). But AdamW on the VM's two cores takes 6.7–8.1 times
+>   as long as on the M3's eight, 38–49% of a step. GPT-2's fine-tune step takes 2.27 s at 4,096
+>   padded ids, 1,803 ids a second.
+> - **Derivation 9's four rules pass.**
+>   - Step 1 lies within 0.003 of 10·Δ.
+>   - Phase 7's val is 3.4875 against the M3's 3.4771, 0.76σ of five seeds.
+>   - The fine-tune's val is 2.1240, phase 12's to the four places, at D11's epoch, and its whole
+>     log lies within 1.3·10⁻⁶ of the M3's. It took 49.6 min, at 0.77 of the M3's rate.
+>   - Checkpoints resume across the machines to the four places, both ways.
+> - **Every test on the Mac keeps its bits** (`TestSameBits`).
+
 ## Phase 12c: The optimizer along the symmetries *(research side phase)*
 
 Added on 2026-12-03 at the user's request, from the side thread of `tasks/geometry.md`, which
@@ -1533,6 +1559,15 @@ weights; a rate held for hours, with the laptop's heat and fan among its causes.
 > they would have saved little. At 50–100M parameters and T = 1024 both come back: AdamW on the
 > CPU, at 1.75 ns a parameter, takes about 0.15 s a step at 85M, and attention's probabilities at
 > GPT-2's shape are 604 MB a window.
+
+> From phase 12b: **on a card whose host is weak, the CPU's part bounds the step.** On the T4's
+> machine AdamW and the clipped norm take 38–49% of a step, against 11–14% on the M3. The weights
+> going up and the gradients coming down take 11–19% of a pass at 6 GB/s, and k times that with k
+> micro-batches. AdamW on the GPU removes both: the weights, the gradients and the moments stay
+> on the card, and only the losses cross. A pass of S has 146 launches. At 12.6–20.4 µs of the
+> CPU a launch, that is 1.8–3.0 ms of its 16.8 ms, and the small kernels take 10–21 µs each,
+> about a launch's time. That is the case for CUDA graphs, though phase 12b did not measure what
+> they would save.
 
 - The target shape is phase 18's: d of about 512–768, T = 1024, V = 32,768. Today a step runs
   about 1 TFLOPS at M, and its large products alone 2.2–2.5.
@@ -1961,8 +1996,11 @@ arXiv in the browser opens; the server refuses a request from a page in the brow
   rented H100 (~300 TFLOPS). The Ultra's month buys about 400M parameters. The H100 is Linux and
   NVIDIA, so it needs a side phase like 10b: CUDA reached from Go without cgo, our own kernels
   (no cuBLAS), bf16 on its tensor cores, and with several cards our own all-reduce of the
-  gradients. Phase 12b brings CUDA's driver API and our kernels on Windows first; what is left
-  here is Linux's loader without cgo, the tensor cores and the all-reduce. Running it on small machines takes training past Chinchilla's 20 tokens a parameter
+  gradients. Phase 12b brought CUDA's driver API and our kernels, on Windows and a T4
+  (2026-12-30). What is left here is Linux's loader without cgo; the tensor cores, which our
+  float32 product left unused at 4.2 TFLOPS, 53% of the T4's float32 peak; AdamW on the GPU,
+  since a cloud machine's few cores bound a step (phase 17); and the all-reduce. Running it on
+  small machines takes training past Chinchilla's 20 tokens a parameter
   (Llama 3 8B saw about 1,900), and weights quantized to 8 or 4 bits at release: 1B parameters
   in 4 bits are 0.5 GB, against about 16 bytes a parameter in training. Polish text may run short
   at this size. Decided after phase 20, by what Little Tolk's recipe shows.

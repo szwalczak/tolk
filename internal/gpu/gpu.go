@@ -1,7 +1,7 @@
-// Package gpu runs the GPT of internal/gpt on the GPU: kernels in MSL,
-// checked against the CPU ops they replace, and a model whose numbers the
-// CPU's model shares. The plan and its derivations are in tasks/10b-gpu.md
-// (phase 10b).
+// Package gpu runs the GPT of internal/gpt on the GPU: kernels in MSL and
+// in CUDA C, checked against the CPU ops they replace, and a model whose
+// numbers the CPU's model shares. The plan and its derivations are in
+// tasks/10b-gpu.md (phase 10b), and CUDA's in tasks/12b-cuda.md (phase 12b).
 //
 //   - This file: the Context, which holds the device and the package's
 //     kernels, compiled once a process (D5).
@@ -45,7 +45,9 @@
 //     beside each Proj and Out, two forward and four backward (step 12
 //     there).
 //   - arena.go: the matrices of a pass, laid out in one buffer that grows to
-//     the largest pass (derivation 9).
+//     the largest pass (derivation 9), or that a run reserves for its
+//     largest before its first step (Reserve, steps 7 and 8 of
+//     tasks/12b-cuda.md).
 //
 // The M3's GPU flushes a subnormal float32 to zero, as an operand and as a
 // result of its arithmetic, where the CPU keeps it (TestSubnormals). So a

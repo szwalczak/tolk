@@ -8,9 +8,10 @@ import (
 )
 
 // The arena: the matrices of a pass of the Model, one after another in one
-// buffer of the device that grows to the largest pass (derivation 9). In
-// evaluation the blocks share one layer of them; in training each keeps its
-// own, with the backward pass's (layout).
+// buffer of the device that grows to the largest pass (derivation 9), or to
+// a run's largest before its first step (Reserve). In evaluation the blocks
+// share one layer of them; in training each keeps its own, with the backward
+// pass's (layout).
 
 // staged is the host's side of a pass, kept from one pass to the next: the
 // numbers that it uploads into its acts of the same names, and what it
