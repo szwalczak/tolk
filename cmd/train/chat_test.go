@@ -93,7 +93,9 @@ func TestRunChat(t *testing.T) {
 
 // chatStoppedAt writes the checkpoint of cfg's fine-tune, stopped after its
 // point at step stop, into path, as -save would have written it there, and
-// returns path: run's start, then TrainAndReport with a Done.
+// returns path: run's start, then TrainAndReport with a Done. On the GPU it
+// also holds that the run's passes, of train's batches and val's, take no
+// memory past what onGPU reserved (recipe.Run.LargestPass).
 func chatStoppedAt(t *testing.T, cfg config, stop int, path string) string {
 	t.Helper()
 	r, base, tok, err := startBase(cfg.data, cfg.recipe, nil)
@@ -114,6 +116,7 @@ func chatStoppedAt(t *testing.T, cfg config, stop int, path string) string {
 			t.Fatal(err)
 		}
 		defer g.Release()
+		defer kept(t, g)()
 	}
 	done := make(chan struct{})
 	x.TC.Done = done

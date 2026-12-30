@@ -715,6 +715,35 @@ func (x *Run) passes() trainer.Model {
 	return x.Model
 }
 
+// LargestPass returns the rows n and the window t that bound every training
+// pass of x's run, for a device to lay out before its first
+// (gpu.Model.Reserve, D9 of tasks/12b-cuda.md): each has at most n rows in
+// windows of at most t.
+//   - A GPT on windows trains on micro-batches of Batch/Accum windows of T
+//     (trainer.Accumulate), so n = Batch/Accum·T and t = T. Its log's
+//     evaluations, in batches of gpt.Config.Batches, are Reserve's own to
+//     bound.
+//   - On a chat corpus a pass is one batch of B conversations padded to its
+//     longest window t_b (D7 of tasks/12-finetune.md), B·t_b rows: train's
+//     batches in training, val's in the log's evaluation, a pass with fewer
+//     matrices of the same shape. So n is the largest B·t_b and t the largest
+//     t_b over all of them, which may be two batches' (gpu.Model.Reserve).
+//
+// Panics for an MLP's run, which has no such passes.
+func (x *Run) LargestPass() (n, t int) {
+	if x.Recipe.Model != GPT {
+		panic(fmt.Sprintf("recipe: LargestPass of an %s's run, want a GPT's", x.Recipe.Model))
+	}
+	if x.chat == nil {
+		return x.Recipe.Batch / x.Recipe.Accum * x.Recipe.Context, x.Recipe.Context
+	}
+	for b, convs := range x.chat.Batches {
+		tb := x.chat.window(b)
+		n, t = max(n, len(convs)*tb), max(t, tb)
+	}
+	return n, t
+}
+
 // Scorer returns what scores the positions of x's GPT at a stride: Passes if
 // it is set, and the gpt.Model otherwise. Panics for an MLP's run.
 func (x *Run) Scorer() Scorer {

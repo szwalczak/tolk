@@ -184,14 +184,22 @@ func (ch *Chat) ValBatches() []int {
 // their windows, Σ windowRows, without the pads.
 func (ch *Chat) padded(bs []int) (ids, rows int) {
 	for _, b := range bs {
-		t := 0
 		for _, s := range ch.Batches[b] {
-			t = max(t, windowRows(s))
 			rows += windowRows(s)
 		}
-		ids += len(ch.Batches[b]) * t
+		ids += len(ch.Batches[b]) * ch.window(b)
 	}
 	return ids, rows
+}
+
+// window returns the window t of batch b, to which chat.Template.Pad pads its
+// conversations: the rows of its longest.
+func (ch *Chat) window(b int) int {
+	t := 0
+	for _, s := range ch.Batches[b] {
+		t = max(t, windowRows(s))
+	}
+	return t
 }
 
 // PaddedScorer scores a padded batch: its weighted mean loss and its weight

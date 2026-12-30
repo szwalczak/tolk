@@ -258,12 +258,17 @@ func kindCounts(g *Model, ids []uint16, ends []int) map[string]int {
 
 // kindTimes returns the GPU's time of each kind of kernel of g's training
 // pass of the windows that end at ends, timed alone (kindOf): the pass with
-// that kind's dispatches alone, the best of 5, by the GPU's clock. It also
-// returns how many dispatches of each kind a pass has (kindCounts), and the
-// GPU's time of the whole pass, the best of 5. The passes after the first
-// read what the passes before left in the model's buffers: a kernel's time
-// does not depend on its numbers.
-func kindTimes(g *Model, ids []uint16, ends []int) (times map[string]time.Duration, counts map[string]int, whole time.Duration) {
+// that kind's dispatches alone, the best of 5, by the GPU's clock, less the
+// copies'. It also returns how many dispatches of each kind a pass has
+// (kindCounts); the copies' time, a pass cut to no kernel, the best of 5,
+// which on a card is derivation 6's weights up and gradients down and on
+// shared memory next to nothing; and the GPU's time of the whole pass, the
+// best of 5. Every cut pass copies what the whole does, so each kind's time
+// is its pass's less the copies', at least 0, and the kinds and the copies
+// add up to the whole once. The passes after the first read what the passes
+// before left in the model's buffers: a kernel's time does not depend on its
+// numbers.
+func kindTimes(g *Model, ids []uint16, ends []int) (times map[string]time.Duration, counts map[string]int, copies, whole time.Duration) {
 	counts = kindCounts(g, ids, ends)
 	best := func() time.Duration {
 		b := time.Duration(math.MaxInt64)
@@ -274,13 +279,15 @@ func kindTimes(g *Model, ids []uint16, ends []int) (times map[string]time.Durati
 		return b
 	}
 	whole = best()
+	g.only = func(string, [3]int) bool { return false }
+	copies = best()
 	times = map[string]time.Duration{}
 	for kind := range counts {
 		g.only = func(name string, groups [3]int) bool { return kindOf(name, groups) == kind }
-		times[kind] = best()
+		times[kind] = max(best()-copies, 0)
 	}
 	g.only = nil
-	return times, counts, whole
+	return times, counts, copies, whole
 }
 
 // TestPassKinds: what TestStepCost reads of a pass, on a small model of L = 2
@@ -378,7 +385,15 @@ func ms(d time.Duration) string { return fmt.Sprintf("%.2f", d.Seconds()*1000) }
 //     AdamW, from the parts and the division timed alone;
 //   - each kind of kernel of the pass timed alone by the GPU's clock
 //     (kindTimes), with its dispatches, its share of the whole pass, and the
-//     sum of the kinds against the whole: what the dispatches overlap.
+//     sum of the kinds against the whole: what the dispatches overlap;
+//   - the copies of a pass by the GPU's clock, a pass cut to no kernel: on a
+//     card the weights up and the gradients down, 8N bytes (derivation 6 of
+//     tasks/12b-cuda.md), with their rate, and their share of the pass and
+//     of a run's step of 4 micro-batches, which copies them four times. The
+//     rate is left out where the copies take under 1% of the pass, as on
+//     Metal: the GPU's clock sees none there (shared buffers are read in
+//     place, and the copying Metal copies on the CPU, in End), only an empty
+//     command buffer's microseconds, whose rate would mean nothing.
 //
 // It takes about 8 s.
 func TestStepCost(t *testing.T) {
@@ -436,7 +451,7 @@ func TestStepCost(t *testing.T) {
 			fmt.Fprintf(&log, "  a run's step of 4 micro-batches: %s ms, %.0f tokens/s, the division by 4 %s ms; AdamW and the norm %.1f%% of it\n",
 				ms(run), 4*tokens/run.Seconds(), ms(div), 100*float64(p.clip+p.adam)/float64(run))
 
-			times, counts, whole := kindTimes(st.g, st.ids, st.ends)
+			times, counts, copies, whole := kindTimes(st.g, st.ids, st.ends)
 			kinds := slices.SortedFunc(maps.Keys(times), func(a, b string) int { return int(times[b] - times[a]) })
 			fmt.Fprintf(&log, "  %-38s %10s %8s %7s\n", "kind of kernel, alone", "dispatches", "GPU ms", "share")
 			var sum time.Duration
@@ -445,8 +460,17 @@ func TestStepCost(t *testing.T) {
 				fmt.Fprintf(&log, "  %-38s %10d %8s %6.1f%%\n", k, counts[k], ms(times[k]), 100*float64(times[k])/float64(whole))
 			}
 			att := times["products of attention"] + times["softmax"] + times["softmax_backward"]
-			fmt.Fprintf(&log, "  the kinds' sum %s ms against the whole pass %s ms; attention's products and softmaxes %.1f%% of the pass",
-				ms(sum), ms(whole), 100*float64(att)/float64(whole))
+			bytes := 0 // the weights up and the gradients down, 8N
+			for _, q := range st.params {
+				bytes += 2 * 4 * len(q.W.Data)
+			}
+			fmt.Fprintf(&log, "  %-38s %10s %8s %6.1f%%\n", "the copies (a pass cut to no kernel)", "", ms(copies), 100*float64(copies)/float64(whole))
+			if 100*copies >= whole { // not on Metal, whose GPU's clock sees no copies
+				fmt.Fprintf(&log, "  the copies: 8N = %.1f MB, %.2f GB/s if they are all that the cut pass moves; %.1f%% of a run's step of 4 micro-batches\n",
+					float64(bytes)/1e6, float64(bytes)/copies.Seconds()/1e9, 100*4*float64(copies)/float64(run))
+			}
+			fmt.Fprintf(&log, "  the kinds' sum and the copies %s ms against the whole pass %s ms; attention's products and softmaxes %.1f%% of the pass",
+				ms(sum+copies), ms(whole), 100*float64(att)/float64(whole))
 			t.Log("\n" + log.String())
 		})
 	}

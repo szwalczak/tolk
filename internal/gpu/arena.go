@@ -182,20 +182,25 @@ func (g *Model) eval(ids []uint16, t, k int) acts {
 }
 
 // Reserve makes room on the device for the largest passes of a run, before
-// its first (D9 of tasks/12b-cuda.md): a training pass of n rows in windows
-// of t, as LossGrad's of n/T windows or LossGradPadded's of n rows padded to
-// t, and an evaluation's batch of gpt.Config.Batches, EvalWindows(T) windows
-// of T, every row of either through the head. It grows the arena to the
-// larger of the two now, so that no pass of the run fails for memory midway.
-// If the device has not the bytes free, it returns an error that names what
-// the passes need and what the device has, and allocates nothing.
+// its first (D9 of tasks/12b-cuda.md): the training passes of at most n rows
+// in windows of at most t, as LossGrad's of n/T windows or LossGradPadded's
+// of n rows padded to t, and an evaluation's batch of gpt.Config.Batches,
+// EvalWindows(T) windows of T, every row of either through the head. Every
+// matrix of a pass grows with its rows and its window, and none with the
+// count of its windows, so the layout of n rows in windows of t holds every
+// such pass, and n need not be a multiple of t: a fine-tune's batches pad
+// conversations of many lengths, and the most padded ids of a batch and its
+// longest window may come from two batches (recipe.Run.LargestPass). It
+// grows the arena to the larger of the two layouts now, so that no pass of
+// the run fails for memory midway. If the device has not the bytes free, it
+// returns an error that names what the passes need and what the device has,
+// and allocates nothing.
 //
-// Panics as a pass does (check), and unless 1 ≤ t ≤ T and n is a positive
-// multiple of t.
+// Panics as a pass does (check), and unless 1 ≤ t ≤ min(n, T).
 func (g *Model) Reserve(n, t int) error {
 	c := g.m.Config
-	if t < 1 || t > c.T || n < 1 || n%t != 0 {
-		panic(fmt.Sprintf("gpu: Reserve of %d rows in windows of t = %d, want 1 ≤ t ≤ %d and n a positive multiple of t", n, t, c.T))
+	if t < 1 || t > c.T || t > n {
+		panic(fmt.Sprintf("gpu: Reserve of %d rows in windows of t = %d, want 1 ≤ t ≤ min(n, %d)", n, t, c.T))
 	}
 	g.check()
 	_, train := g.layout(nil, n, t, n, true)

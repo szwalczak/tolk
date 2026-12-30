@@ -316,7 +316,8 @@ func newFlags(cfg *config) *flag.FlagSet {
 // recipe.Resume refuses or that is not of a GPT, a corpus that cannot be loaded
 // (recipe.Load), -prompts on a corpus whose evaluation prompts recipe.Prompts
 // cannot give, a prompt that the vocabulary cannot encode, a CPU profile that
-// cannot start, -gpu where there is no GPU or at a dropout above 0 (onGPU), a
+// cannot start, -gpu where there is no GPU, at a dropout above 0, or for a
+// run whose passes the GPU's memory cannot hold (onGPU), a
 // base that cannot be loaded (startBase) or that FromBase refuses, -epochs
 // below 0 or on a corpus that is not a chat corpus, -test on a chat corpus, a
 // checkpoint that cannot be written, which ends the run there, or the first
@@ -488,10 +489,15 @@ func startBase(dir string, r recipe.Recipe, set map[string]bool) (recipe.Recipe,
 // runs the passes of training and of evaluation from then on, as x's report
 // and run's last lines read them. Everything else keeps the gpt.Model, which
 // computes on the same numbers: the optimizer, the samples, the prompts'
-// continuations and the checkpoints. It returns the GPU's model, which the
-// caller releases at the end. Its error is gpu.New's, gpu.ErrNoDevice
-// where there is no GPU (D3), or NewModel's, for a dropout above 0 (D7).
-// NewModel takes RMSNorm, SwiGLU and RoPE (step 7 of tasks/11-modern.md).
+// continuations and the checkpoints. The device makes room for the run's
+// largest passes before its first step (Reserve of recipe.Run.LargestPass,
+// D9 of tasks/12b-cuda.md), so that a run the device cannot hold is refused
+// now, not in the middle. It returns the GPU's model, which the caller
+// releases at the end. Its error is gpu.New's, gpu.ErrNoDevice where there
+// is no GPU (D3), NewModel's, for a dropout above 0 (D7) or mirrors past the
+// device's memory, or Reserve's, which names what the passes need and what
+// the device has; after an error nothing is held. NewModel takes RMSNorm,
+// SwiGLU and RoPE (step 7 of tasks/11-modern.md).
 func onGPU(x *recipe.Run) (*gpu.Model, error) {
 	ctx, err := gpu.New()
 	if err != nil {
@@ -499,6 +505,10 @@ func onGPU(x *recipe.Run) (*gpu.Model, error) {
 	}
 	g, err := gpu.NewModel(ctx, x.Model.(*gpt.Model))
 	if err != nil {
+		return nil, err
+	}
+	if err := g.Reserve(x.LargestPass()); err != nil {
+		g.Release()
 		return nil, err
 	}
 	x.Passes = g

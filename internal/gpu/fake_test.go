@@ -222,10 +222,15 @@ func TestNewModelErrors(t *testing.T) {
 // rows in windows of t and an evaluation's batch, EvalWindows(T) windows of
 // T, which then serves both kinds of pass with no buffer more, and Held
 // counts it with the mirrors and RoPE's table. A second Reserve that fits is
-// none. Past the device's free memory it returns an error that names the
-// need and the free bytes, and keeps the arena it had; the old arena's bytes
-// count as free, since it goes before the new one comes. It panics for rows
-// that are no whole windows, and for a window past T.
+// none. Rows that are no whole windows bound a fine-tune's padded passes: at
+// 12T − 2 rows in windows of T (T = 16), where a training pass's layout is
+// past the evaluation's, batches of 11 windows of T, 23 of T/2, and 12 of
+// T − 1 and 1 padded to T − 1, run with no buffer more, though the last two
+// have more rows than the 11T of the whole windows below 12T − 2.
+// Past the device's free memory it returns an error that names the need and
+// the free bytes, and keeps the arena it had; the old arena's bytes count as
+// free, since it goes before the new one comes. It panics for a window past
+// its rows or past T.
 func TestReserve(t *testing.T) {
 	s := ropeModel(t)
 	c := s.c
@@ -252,6 +257,30 @@ func TestReserve(t *testing.T) {
 		t.Errorf("passes and a Reserve that fit made another arena, or %v", err)
 	}
 
+	padded := gpuModel(t, fakeContext(t, newFake()), s.model())
+	m := 12*c.T - 2
+	_, rows := padded.layout(nil, m, c.T, m, true)
+	if !(rows > eval) { // else the evaluation's arena would hold the padded passes whatever Reserve made of m
+		t.Fatalf("a training pass of %d rows lays out %d floats and an evaluation %d, want the first larger", m, rows, eval)
+	}
+	if err := padded.Reserve(m, c.T); err != nil {
+		t.Fatal(err)
+	}
+	arena := padded.arena.buf
+	if arena.Len() != 4*rows {
+		t.Errorf("Reserve of %d rows in windows of %d made an arena of %d bytes, want %d", m, c.T, arena.Len(), 4*rows)
+	}
+	whole, half := slices.Repeat([]int{c.T}, 11), slices.Repeat([]int{c.T / 2}, 23)
+	short := append([]int{c.T - 1}, slices.Repeat([]int{1}, 11)...)
+	for _, lens := range [][]int{whole, half, short} {
+		p, _ := conversations(2, c.V, slices.Max(lens), lens)
+		padded.LossGradPadded(p)
+		if padded.arena.buf != arena {
+			t.Errorf("a padded pass of %d windows of %d grew the arena that Reserve made for %d rows in windows of %d",
+				len(lens), slices.Max(lens), m, c.T)
+		}
+	}
+
 	n := 64 * c.T
 	_, big := g.layout(nil, n, c.T, n, true)
 	d.workingSet = d.allocated - buf.Len() + 4*big - 1
@@ -266,9 +295,9 @@ func TestReserve(t *testing.T) {
 	if err := g.Reserve(n, c.T); err != nil || g.arena.bytes() != 4*big {
 		t.Errorf("Reserve at the very free memory: %v, an arena of %d bytes, want %d", err, g.arena.bytes(), 4*big)
 	}
-	testutil.MustPanicWith(t, "rows that are no whole windows", "gpu: Reserve of", func() { g.Reserve(c.T+1, c.T) })
-	testutil.MustPanicWith(t, "a window past T", "gpu: Reserve of", func() { g.Reserve(c.T+1, c.T+1) })
-	testutil.MustPanicWith(t, "no rows", "gpu: Reserve of", func() { g.Reserve(0, c.T) })
+	testutil.MustPanicWith(t, "a window past its rows", "gpu: Reserve of", func() { g.Reserve(c.T-1, c.T) })
+	testutil.MustPanicWith(t, "a window past T", "gpu: Reserve of", func() { g.Reserve(2*c.T+2, c.T+1) })
+	testutil.MustPanicWith(t, "no window", "gpu: Reserve of", func() { g.Reserve(c.T, 0) })
 }
 
 // TestPassCopies: what each pass copies where the host does not see the

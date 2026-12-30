@@ -654,10 +654,13 @@ func (s *Session) begin(on Device) (func(), error) {
 
 // passes returns what runs the passes of x on the device on, and what gives
 // it up once the run has ended: x's model on the CPU, with nothing to give
-// up, and on the GPU a gpu.Model over its memory, which Release gives up. It
+// up, and on the GPU a gpu.Model over its memory, which Release gives up,
+// with room made for the run's largest passes before its first step
+// (gpu.Model.Reserve of recipe.Run.LargestPass, D9 of tasks/12b-cuda.md). It
 // returns an error for a device that is neither, and on the GPU for an MLP,
-// which has no passes there, where there is no GPU (gpu.ErrNoDevice),
-// and for a dropout above 0 (gpu.NewModel).
+// which has no passes there, where there is no GPU (gpu.ErrNoDevice), for a
+// dropout above 0 (gpu.NewModel), and for passes past the device's memory
+// (Reserve), holding nothing then.
 func passes(x *recipe.Run, on Device) (trainer.Model, func(), error) {
 	switch on {
 	case CPU:
@@ -673,6 +676,10 @@ func passes(x *recipe.Run, on Device) (trainer.Model, func(), error) {
 		}
 		g, err := gpu.NewModel(c, m)
 		if err != nil {
+			return nil, nil, err
+		}
+		if err := g.Reserve(x.LargestPass()); err != nil {
+			g.Release()
 			return nil, nil, err
 		}
 		return g, g.Release, nil

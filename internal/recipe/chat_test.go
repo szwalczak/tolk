@@ -752,3 +752,52 @@ func TestRealChat(t *testing.T) {
 	c.describeChat(cli.NewPrinter(&b), r)
 	t.Logf("the report's lines:\n%s", b.String())
 }
+
+// TestLargestPass (D9 of tasks/12b-cuda.md): the shape that bounds every
+// training pass of a run. A GPT on windows at Batch = 4 and Accum = 2 trains
+// on micro-batches of 2 windows of T: 2T rows in windows of T. On a chat
+// corpus every batch, of train and of val, padded as the run pads it
+// (chat.Template.Pad), has at most n rows in windows of at most t, and some
+// batch has n rows and some its window t: the bound is no looser than the
+// batches. Two batches may bound it apart: of a train batch of T conversations
+// of windows of 2 and a val batch of windows of T − 1 and 2, n is the first's
+// 2T rows and t the second's T − 1, its longest window's, not its last's. An
+// MLP's run panics.
+func TestLargestPass(t *testing.T) {
+	r := smallGPT()
+	r.Accum = 2
+	x := New(r, mustLoad(t, testutil.CorpusDir(t, abText), r))
+	if n, tt := x.LargestPass(); n != 2*r.Context || tt != r.Context {
+		t.Errorf("LargestPass of %d windows of %d in %d micro-batches = %d rows in windows of %d, want %d in %d",
+			r.Batch, r.Context, r.Accum, n, tt, 2*r.Context, r.Context)
+	}
+
+	dir, _ := chatFiles(t)
+	x, c := startChat(t, dir, smallChat())
+	n, tt := x.LargestPass()
+	var p gpt.Padded
+	rows, window := 0, 0
+	for b := range x.chat.Batches {
+		p, _ = x.chat.pad(p, nil, c.IDs, b, false)
+		if len(p.X) > n || p.T > tt {
+			t.Errorf("batch %d pads to %d rows in windows of %d, past LargestPass's %d in %d", b, len(p.X), p.T, n, tt)
+		}
+		rows, window = max(rows, len(p.X)), max(window, p.T)
+	}
+	if n != rows || tt != window {
+		t.Errorf("LargestPass = %d rows in windows of %d, want the batches' most, %d in %d", n, tt, rows, window)
+	}
+	t.Logf("%d batches at a budget of %d: at most %d rows, in windows of at most %d", len(x.chat.Batches), x.Recipe.Budget, n, tt)
+
+	conv := func(rows int) dataset.Range { return dataset.Range{Lo: 0, Hi: rows + 1} } // a conversation's span of a window of rows
+	long := x.Recipe.Context - 1
+	x.chat.Batches = [][]dataset.Range{slices.Repeat([]dataset.Range{conv(2)}, long+1), {conv(long), conv(2)}}
+	x.chat.TrainBatches = 1
+	if n, tt := x.LargestPass(); n != 2*(long+1) || tt != long {
+		t.Errorf("LargestPass of train's batch of %d windows of 2 and val's of %d and 2 = %d rows in windows of %d, want %d in %d",
+			long+1, long, n, tt, 2*(long+1), long)
+	}
+
+	m := New(small(), mustLoad(t, testutil.CorpusDir(t, abText), small()))
+	testutil.MustPanicWith(t, "an MLP's run", "recipe: LargestPass of an mlp's run", func() { m.LargestPass() })
+}

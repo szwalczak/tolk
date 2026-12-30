@@ -303,7 +303,9 @@ func paddedStepper(tb testing.TB, ctx *Context, t, b int) stepper {
 // 1,024 − t rows more for AdamW and the clipped norm, so the prediction is
 // the same time within the runs' noise. It logs each step's time and ids a
 // second, LossGrad's and the GPU's within it, their ratio, and each run's
-// memory, the peak and the device's buffers. Run alone on the machine;
+// memory, the process's peak and the device's buffers, apart: their sum is
+// the M3's memory, and on a card the second is the card's (step 8 of
+// tasks/12b-cuda.md). Run alone on the machine;
 // about 1 min 45 s, and 10.7 GB at its largest shape:
 //
 //	LLM_LONG=1 go test -v -run 'TestGPT2PaddedStep$' ./internal/gpu
@@ -311,19 +313,19 @@ func TestGPT2PaddedStep(t *testing.T) {
 	testutil.LongExperiment(t)
 	testContext(t) // skips without a GPU, before any child runs
 	var log strings.Builder
-	fmt.Fprintf(&log, "%5s %3s | %8s %6s %8s %7s %6s | %8s %6s %8s %7s %6s | %6s\n",
-		"t", "B", "step", "ids/s", "LossGrad", "GPU", "memory", "step", "ids/s", "padded", "GPU", "memory", "ratio")
+	fmt.Fprintf(&log, "%5s %3s | %8s %6s %8s %7s %10s | %8s %6s %8s %7s %10s | %6s\n",
+		"t", "B", "step", "ids/s", "LossGrad", "GPU", "host+dev", "step", "ids/s", "padded", "GPU", "host+dev", "ratio")
 	for _, tt := range gpt2StepTs {
 		b := 4096 / tt
 		plain, padded := gpt2StepSpawn(t, tt, b, false), gpt2StepSpawn(t, tt, b, true)
 		rate := func(r gpt2StepRun) float64 { return float64(r.b*r.t) / r.p.step.Seconds() }
-		gb := func(r gpt2StepRun) string { return fmt.Sprintf("%.2f", float64(r.memory())/1e9) }
-		fmt.Fprintf(&log, "%5d %3d | %8s %6.0f %8s %7s %6s | %8s %6.0f %8s %7s %6s | %6.3f\n", tt, b,
+		gb := func(r gpt2StepRun) string { return fmt.Sprintf("%.2f+%.2f", float64(r.peak)/1e9, float64(r.alloc)/1e9) }
+		fmt.Fprintf(&log, "%5d %3d | %8s %6.0f %8s %7s %10s | %8s %6.0f %8s %7s %10s | %6.3f\n", tt, b,
 			ms(plain.p.step), rate(plain), ms(plain.p.lossGrad), ms(plain.p.gpu), gb(plain),
 			ms(padded.p.step), rate(padded), ms(padded.p.lossGrad), ms(padded.p.gpu), gb(padded),
 			padded.p.step.Seconds()/plain.p.step.Seconds())
 	}
 	fmt.Fprintf(&log, "(a step's mean in ms: TestGPT2Step's at T = t, then the fine-tune's at T = 1,024, LossGrad's or LossGradPadded's\n"+
-		" part and the GPU's within it; memory in GB, the process's peak and the device's buffers; ratio, the fine-tune's step over step 1's)")
+		" part and the GPU's within it; memory in GB, the process's peak + the device's buffers; ratio, the fine-tune's step over step 1's)")
 	t.Log("\n" + log.String())
 }

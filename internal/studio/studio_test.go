@@ -1063,7 +1063,9 @@ func TestCommandLine(t *testing.T) {
 // and resumes on the GPU with the log of the run that never stopped, within
 // the same noise, and once the GPU has given up its buffers the model samples
 // and scores on the CPU, with the weights that the GPU's passes trained. The
-// GPU refuses a GPT with dropout (D7 there), and the session stays Ready.
+// GPU refuses a GPT with dropout (D7 there), and passes past its memory
+// before the first step (D9 of tasks/12b-cuda.md), and the session stays
+// Ready.
 func TestTrainOnGPU(t *testing.T) {
 	gputest.Context(t)
 	const text, tol = "ąb\nąb\nąb\n", 1e-4 // the logs lie 2.1·10⁻⁶ apart trained, and 1.1·10⁻⁷ resumed
@@ -1073,6 +1075,15 @@ func TestTrainOnGPU(t *testing.T) {
 		t.Errorf("Train(GPU) of a GPT with dropout = %v, and the session %s; want D7's error, and ready", err, s.Status().State)
 	}
 	r.Dropout = 0
+	big := newSession(t, dir)
+	large := r
+	large.Batch = 1 << 27
+	if err := big.Build(large); err != nil {
+		t.Fatal(err)
+	}
+	if err := big.Train(GPU); err == nil || !strings.Contains(err.Error(), "free (D9 of tasks/12b-cuda.md)") || big.Status().State != Ready {
+		t.Errorf("Train(GPU) of %d windows a step = %v, and the session %s; want Reserve's error, and ready", large.Batch, err, big.Status().State)
+	}
 	sessions, logs, csvs := map[Device]*Session{}, map[Device][]trainer.Point{}, map[Device]string{}
 	for _, on := range []Device{CPU, GPU} {
 		s := newSession(t, dir)
