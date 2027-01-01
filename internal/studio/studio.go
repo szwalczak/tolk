@@ -20,7 +20,9 @@
 // fine-tune's checkpoint, a chat model, and samples a continuation of its chat
 // template, the special tokens shown by their names apart from the text
 // (Drawn); the fine-tune itself trains in cmd/train (step 11 of
-// tasks/12-finetune.md).
+// tasks/12-finetune.md). With a chat model it also holds a conversation, whose
+// replies it streams as they are drawn (talk.go, step 5 of
+// tasks/13-conversation.md).
 package studio
 
 import (
@@ -51,7 +53,9 @@ import (
 // it trains, and Done once its run has ended, finished, stopped or diverged,
 // or with a model loaded from a checkpoint. Train starts a run from step 0
 // once: Done goes on to Ready only through Build, and back to Training only
-// through Resume, which continues the run from its last point.
+// through Resume, which continues the run from its last point. Replying is Done
+// while the model of a conversation draws a reply (D7 of
+// tasks/13-conversation.md): Say and Again enter it, and its end leaves it.
 type State string
 
 const (
@@ -60,6 +64,7 @@ const (
 	Training State = "training"
 	Stopping State = "stopping"
 	Done     State = "done"
+	Replying State = "replying"
 )
 
 // action is what a caller asks of a session, and needs the states in which
@@ -69,9 +74,11 @@ const (
 // that has done all its steps cannot be resumed, nor can a fine-tune, which
 // resumes in cmd/train (step 11 of tasks/12-finetune.md).
 // The compare chart reads only the runs that have ended (D15), so it is
-// allowed in every state, and so are a sample and a score of GPT-2, which
-// needs no model of the session's (Source); like every action, they are
-// refused once the session is closed.
+// allowed in every state. So are a sample and a score of GPT-2, which needs no
+// model of the session's (Source), but while Replying: then whatever needs the
+// owner is refused, rather than left to wait for the reply, up to 20 s (D7 of
+// tasks/13-conversation.md). StopReply, as Stop, is allowed in every state.
+// Every action is refused once the session is closed.
 type action string
 
 const (
@@ -86,6 +93,9 @@ const (
 	load    action = "load"
 	resume  action = "resume"
 	useGPT2 action = "gpt2" // a sample or a score of GPT-2
+	say     action = "say"
+	again   action = "again"
+	fresh   action = "new" // NewTalk
 )
 
 var needs = map[action][]State{
@@ -93,13 +103,16 @@ var needs = map[action][]State{
 	train:   {Ready},
 	sample:  {Ready, Training, Stopping, Done},
 	score:   {Ready, Training, Stopping, Done},
-	chart:   {Ready, Training, Stopping, Done},
-	csv:     {Ready, Training, Stopping, Done},
-	compare: {Empty, Ready, Training, Stopping, Done},
+	chart:   {Ready, Training, Stopping, Done, Replying},
+	csv:     {Ready, Training, Stopping, Done, Replying},
+	compare: {Empty, Ready, Training, Stopping, Done, Replying},
 	save:    {Done},
 	load:    {Empty, Ready, Done},
 	resume:  {Done},
 	useGPT2: {Empty, Ready, Training, Stopping, Done},
+	say:     {Done},
+	again:   {Done},
+	fresh:   {Done},
 }
 
 var (
@@ -120,7 +133,8 @@ var (
 // where reading its whole window for each id took 15 s and 18 s. To score, it
 // still reads T ids for each, so it holds the owner, and its run, for longer:
 // 3.3 s and 6.6 s, which is why the page's GPT is the first. A text to score
-// is bounded as a prompt is.
+// is bounded as a prompt is, and so is a question of a conversation (Say),
+// before it is encoded and its tokens are counted.
 //
 // GPT-2 draws an id in about 20 ms on the CPU, 300 times the page's GPT's
 // 0.064 ms, so its sample is bounded at 1,000 ids, about 20 s (step 10 of
@@ -195,6 +209,13 @@ type Status struct {
 	// that has not diverged and has steps left. The page enables Resume by it.
 	Resumable bool `json:"resumable"`
 
+	// Chat is whether the model can hold a conversation (D1 of
+	// tasks/13-conversation.md): a chat model that has not diverged. Said counts
+	// the changes of that conversation, so that a page that has shown another
+	// count, or another Built, reads Talk again.
+	Chat bool `json:"chat"`
+	Said int  `json:"said"`
+
 	// The run's times (D17), in seconds, its evaluations and the samples drawn
 	// in it included, since it started or was last resumed. Elapsed is the run's
 	// so far, or the whole run's once it has ended, and 0 before it starts and
@@ -214,7 +235,7 @@ type Status struct {
 	ValBits   float64 `json:"valBits"`
 
 	Note string `json:"note"` // why the run ended, once it has (note), after where it was resumed or loaded from
-	Err  string `json:"err"`  // the message of the last action, if it failed: Build, Train, Sample or Score
+	Err  string `json:"err"`  // the message of the last action, if it failed: Build, Train, Sample, Score or Say
 
 	// The runs of the session that have ended, numbered from 1 in the order
 	// they ended (D15), and the runs of the checkpoints it loaded. A run joins
@@ -276,12 +297,14 @@ type Score struct {
 // be called from any goroutine.
 //
 // The owner, a goroutine that NewSession starts, runs every use of the model:
-// Build, Train, Sample and Score are commands that it takes from cmds. While
-// it trains, it takes one in every tick, between two steps, where the model
-// is consistent (design note 2): a sample and a score are served there, and
-// Build and Train are refused. A command that the state does not allow is
-// refused at once, without waiting for the owner, and the owner checks again
-// when it takes it. Stop needs no owner: it closes the run's Done.
+// Build, Train, Sample, Score and Say are commands that it takes from cmds.
+// While it trains, it takes one in every tick, between two steps, where the
+// model is consistent (design note 2): a sample and a score are served there,
+// and Build and Train are refused. While it draws a reply, it takes one between
+// two ids, and refuses it. A command that the state does not allow is refused at
+// once, without waiting for the owner, and the owner checks again when it takes
+// it. Stop needs no owner: it closes the run's Done, as StopReply ends the
+// reply's context.
 //
 // What the others read is published under mu: the owner writes it there, and
 // every reader copies it out, so that no lock is held over a step and no
@@ -398,6 +421,8 @@ type model struct {
 	// state is never read. It is the owner's alone.
 	saved *trainer.State
 
+	talk *talk // the conversation with a chat model that has not diverged, and nil for any other (talk.go)
+
 	stop       chan struct{} // the run's Done, closed by Stop
 	ticks      []trainer.Tick
 	log        []trainer.Point
@@ -459,6 +484,17 @@ func (s *Session) serve(c command) {
 	}
 }
 
+// poll serves at most one command, if one waits, in the owner between two steps
+// of a run or two ids of a reply: one, so that a client that keeps asking cannot
+// hold either.
+func (s *Session) poll() {
+	select {
+	case c := <-s.cmds:
+		s.serve(c)
+	default:
+	}
+}
+
 // do has the owner run f for the action a, if the state allows a, and
 // returns f's error: an error wrapping ErrState at once if the state does not
 // allow a, and again if it no longer does when the owner takes the command or
@@ -510,6 +546,8 @@ func (s *Session) allows(a action) error {
 		return fmt.Errorf("%w: resume while done: the run has done all its %d steps", ErrState, s.m.recipe.Steps)
 	case a == resume && s.m.corpus.Chat != nil:
 		return fmt.Errorf("%w: resume a fine-tune, whose masked passes train in cmd/train -resume (D9 of tasks/12-finetune.md)", ErrState)
+	case a == say || a == again || a == fresh:
+		return s.m.allowsTalk(a)
 	}
 	return nil
 }
@@ -530,11 +568,15 @@ func (s *Session) record(err error) {
 }
 
 // update changes the session with f under the mutex, and notifies the
-// subscribers.
+// subscribers. Once the session is closed it also stops what f has started: a
+// run or a reply that the owner began as Close came, and that Close did not see.
 func (s *Session) update(f func()) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	f()
+	if s.closed {
+		s.stopAll()
+	}
 	s.notify()
 }
 
@@ -688,16 +730,15 @@ func passes(x *recipe.Run, on Device) (trainer.Model, func(), error) {
 }
 
 // run trains m in the owner with trainer.Run and its recipe's settings, its
-// passes run by p, the model's own or the GPU's (passes), from the state of
-// its last point (model.saved), or from step 0 for a model built, which has
-// none, with the hooks of D6. Each tick is published, and then the owner
-// serves at most one command, so that a client that keeps asking cannot hold
-// the run; each point is published with the time of its evaluation, from the
-// end of the last tick to the point (D17). Once trainer.Run returns, the
-// run is Done, with its note, and its model has diverged if its last point
-// has; in the same change, the run joins the session's runs (D15), and m keeps
-// the state of its last point: the last that trainer.Run gave Config.Save, or
-// the one it started from if it gave none.
+// passes run by p, the model's own or the GPU's (passes), from the state of its
+// last point (model.saved), or from step 0 for a model built, which has none,
+// with the hooks of D6. Each tick is published, and then the owner serves at most
+// one command (poll); each point is published with the time of its evaluation,
+// from the end of the last tick to the point (D17). Once trainer.Run returns, the
+// run is Done, with its note, and its model has diverged if its last point has;
+// in the same change, the run joins the session's runs (D15), and m keeps the
+// state of its last point: the last that trainer.Run gave Config.Save, or the one
+// it started from if it gave none.
 func (s *Session) run(m *model, p trainer.Model) {
 	x, c := m.run, m.corpus
 	tc := x.TC
@@ -711,11 +752,7 @@ func (s *Session) run(m *model, p trainer.Model) {
 	mark := m.start // the end of the last tick
 	tc.Tick = func(k trainer.Tick) {
 		s.update(func() { m.ticks = append(m.ticks, k) })
-		select {
-		case cmd := <-s.cmds:
-			s.serve(cmd)
-		default:
-		}
+		s.poll()
 		mark = time.Now()
 	}
 	tc.Report = func(p trainer.Point) {
@@ -910,9 +947,9 @@ func sampleBounds(n int, prompt string, most int) error {
 
 // with has the owner run f on the model of src, and records its error, as do
 // does: with the session's model, if the state allows the action a, Sample or
-// Score, and the steps it has done; or with GPT-2 (loadGPT2), in any state, at
-// step 0. f may hold the owner for long: the model is the owner's, and so are
-// the tensors that f reads.
+// Score, and the steps it has done; or with GPT-2 (loadGPT2), in any state but
+// Replying, at step 0. f may hold the owner for long: the model is the owner's,
+// and so are the tensors that f reads.
 func (s *Session) with(a action, src Source, f func(l *lm, step int) error) error {
 	if src == GPT2 {
 		return s.do(useGPT2, func() (func(), error) {
@@ -946,7 +983,7 @@ func (s *Session) loadGPT2() (*lm, error) {
 }
 
 // current returns the session's model and the steps it has done, for a
-// command of the owner that uses the model, Sample or Score. Both are
+// command of the owner that uses the model, such as Sample or Say. Both are
 // published under the mutex; the tensors of the model are the owner's.
 func (s *Session) current() (m *model, step int) {
 	s.mu.Lock()
@@ -1058,6 +1095,9 @@ func (s *Session) Status() Status {
 	st.Recipe, st.Command, st.Params, st.Baseline, st.Note = &r, m.command, m.params, m.baseline, m.note
 	st.TrainBits, st.ValBits = m.trainBits, m.valBits
 	st.Step, st.Steps, st.Resumable = m.step(), r.Steps, s.allows(resume) == nil
+	if m.talk != nil {
+		st.Chat, st.Said = true, m.talk.changes
+	}
 	if n := len(m.log); n > 0 {
 		last := m.log[n-1]
 		st.Last = &last
@@ -1120,12 +1160,19 @@ func (s *Session) WriteCSV(w io.Writer) error {
 	return trainer.WriteCSV(w, m.log)
 }
 
-// Close stops a run, refuses every later action, the reads of Chart and
-// WriteCSV too, and returns once the owner has ended. Status and Subscribe
-// still work.
+// stopAll stops the run or the reply that the owner is at, if any, with s.mu
+// held.
+func (s *Session) stopAll() {
+	s.stopRun()
+	s.stopReply()
+}
+
+// Close stops a run or a reply, refuses every later action, the reads of Chart
+// and WriteCSV too, and returns once the owner has ended. Status, Subscribe and
+// Talk still work.
 func (s *Session) Close() {
 	s.mu.Lock()
-	s.stopRun()
+	s.stopAll()
 	if !s.closed {
 		s.closed = true
 		close(s.quit)

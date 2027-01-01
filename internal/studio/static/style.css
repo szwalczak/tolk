@@ -143,7 +143,7 @@ nav a[aria-current="page"] {
   background: var(--muted-foreground);
 }
 
-#bar[data-state="training"]::before, #bar[data-state="stopping"]::before {
+#bar[data-state="training"]::before, #bar[data-state="stopping"]::before, #bar[data-state="replying"]::before {
   background: var(--brand);
 }
 

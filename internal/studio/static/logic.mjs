@@ -212,13 +212,15 @@ export function by(model, step) {
 // D7), as needs does in studio.go, with Stop while training. The page
 // enables only their buttons; the server refuses the others with a 409. A
 // sample or a score of GPT-2, "gpt2", is allowed in every state (step 10 of
-// tasks/10-gpt2.md).
+// tasks/10-gpt2.md) but replying, which allows no action that needs a model (D7
+// of tasks/13-conversation.md).
 const allowed = {
   empty: ["build", "load", "gpt2"],
   ready: ["build", "train", "sample", "score", "load", "gpt2"],
   training: ["stop", "sample", "score", "gpt2"],
   stopping: ["sample", "score", "gpt2"],
   done: ["build", "resume", "sample", "score", "save", "load", "gpt2"],
+  replying: [],
 };
 
 // allows reports whether a session in state allows action: "build",
@@ -294,6 +296,7 @@ const states = {
   training: "training",
   stopping: "stopping: evaluating the last point",
   done: "done",
+  replying: "replying in the conversation",
 };
 
 // runText returns what the run panel shows of the status st, as /api/status

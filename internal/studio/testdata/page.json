@@ -254,6 +254,9 @@
     }
   },
   "needs": {
+    "again": [
+      "done"
+    ],
     "build": [
       "empty",
       "ready",
@@ -263,20 +266,23 @@
       "ready",
       "training",
       "stopping",
-      "done"
+      "done",
+      "replying"
     ],
     "compare": [
       "empty",
       "ready",
       "training",
       "stopping",
-      "done"
+      "done",
+      "replying"
     ],
     "csv": [
       "ready",
       "training",
       "stopping",
-      "done"
+      "done",
+      "replying"
     ],
     "gpt2": [
       "empty",
@@ -290,6 +296,9 @@
       "ready",
       "done"
     ],
+    "new": [
+      "done"
+    ],
     "resume": [
       "done"
     ],
@@ -300,6 +309,9 @@
       "done"
     ],
     "save": [
+      "done"
+    ],
+    "say": [
       "done"
     ],
     "score": [
@@ -358,6 +370,8 @@
       "step": 7,
       "steps": 50000,
       "resumable": false,
+      "chat": false,
+      "said": 0,
       "trainBits": 1.25,
       "valBits": 1.5,
       "note": "diverged at step 7: the minibatch loss is not finite",
@@ -433,6 +447,8 @@
       "step": 0,
       "steps": 0,
       "resumable": false,
+      "chat": false,
+      "said": 0,
       "trainBits": 0,
       "valBits": 0,
       "note": "",
@@ -489,6 +505,8 @@
       "step": 1234,
       "steps": 3000,
       "resumable": false,
+      "chat": false,
+      "said": 0,
       "trainBits": 1.25,
       "valBits": 1.5,
       "note": "",
@@ -553,6 +571,8 @@
       "step": 1000,
       "steps": 3300,
       "resumable": true,
+      "chat": false,
+      "said": 0,
       "trainBits": 1.25,
       "valBits": 1.5,
       "note": "loaded from s27.ckpt: stopped at step 1000 of 3300; the rate is still 0.0025, not the schedule's end, 0.0003",
@@ -753,6 +773,8 @@
       "step": 0,
       "steps": 50000,
       "resumable": false,
+      "chat": false,
+      "said": 0,
       "trainBits": 1.25,
       "valBits": 1.5,
       "note": "",
@@ -764,6 +786,122 @@
       "left": null,
       "evaluating": 0,
       "baseline": 2.4547
+    },
+    "replying": {
+      "state": "replying",
+      "built": 1,
+      "recipe": {
+        "corpus": "oasst",
+        "cut": 0,
+        "train-frac": 1,
+        "vocab": 50260,
+        "model": "gpt",
+        "context": 1024,
+        "emb": 768,
+        "layers": 12,
+        "heads": 12,
+        "untied": false,
+        "dropout": 0,
+        "hidden": 0,
+        "norm": "",
+        "residual": false,
+        "gain": 0,
+        "act": "",
+        "pos": "",
+        "kv-heads": 0,
+        "opt": "adamw",
+        "lr": 0.00003,
+        "momentum": 0,
+        "beta2": 0.95,
+        "l2": 0,
+        "wd": 0,
+        "sched": "cosine",
+        "drop": 0,
+        "warmup": 28,
+        "clip": 1,
+        "batch": 1,
+        "accum": 1,
+        "steps": 930,
+        "every": 31,
+        "eval": 0,
+        "seed": 1,
+        "base": "gpt2",
+        "budget": 4096
+      },
+      "command": "go run ./cmd/train -corpus oasst -base gpt2 -vocab 50260 -context 1024 -emb 768 -layers 12 -heads 12 -dropout 0 -lr 3e-05 -beta2 0.95 -wd 0 -warmup 28 -clip 1 -batch 1 -budget 4096 -steps 930 -every 31",
+      "params": 124442112,
+      "step": 620,
+      "steps": 930,
+      "resumable": false,
+      "chat": true,
+      "said": 3,
+      "trainBits": 1.25,
+      "valBits": 1.5,
+      "note": "loaded from final.ckpt: stopped at step 620 of 930; the rate is still 1e-05, not the schedule's end, 3e-06",
+      "err": "",
+      "runs": [
+        {
+          "n": 1,
+          "recipe": {
+            "corpus": "oasst",
+            "cut": 0,
+            "train-frac": 1,
+            "vocab": 50260,
+            "model": "gpt",
+            "context": 1024,
+            "emb": 768,
+            "layers": 12,
+            "heads": 12,
+            "untied": false,
+            "dropout": 0,
+            "hidden": 0,
+            "norm": "",
+            "residual": false,
+            "gain": 0,
+            "act": "",
+            "pos": "",
+            "kv-heads": 0,
+            "opt": "adamw",
+            "lr": 0.00003,
+            "momentum": 0,
+            "beta2": 0.95,
+            "l2": 0,
+            "wd": 0,
+            "sched": "cosine",
+            "drop": 0,
+            "warmup": 28,
+            "clip": 1,
+            "batch": 1,
+            "accum": 1,
+            "steps": 930,
+            "every": 31,
+            "eval": 0,
+            "seed": 1,
+            "base": "gpt2",
+            "budget": 4096
+          },
+          "shape": "T = 1024, d = 768, h = 12, L = 12, V = 50260",
+          "command": "go run ./cmd/train -corpus oasst -base gpt2 -vocab 50260 -context 1024 -emb 768 -layers 12 -heads 12 -dropout 0 -lr 3e-05 -beta2 0.95 -wd 0 -warmup 28 -clip 1 -batch 1 -budget 4096 -steps 930 -every 31",
+          "note": "loaded from final.ckpt: stopped at step 620 of 930; the rate is still 1e-05, not the schedule's end, 3e-06",
+          "steps": 620,
+          "valBits": 1.5,
+          "val": 2.125
+        }
+      ],
+      "last": {
+        "step": 620,
+        "batch": 2,
+        "train": 1.875,
+        "val": 2.125,
+        "norm": 1,
+        "maxNorm": 2,
+        "clipped": 0
+      },
+      "elapsed": 0,
+      "perSec": 0,
+      "left": null,
+      "evaluating": 0,
+      "baseline": null
     },
     "stopped": {
       "state": "done",
@@ -809,6 +947,8 @@
       "step": 1234,
       "steps": 50000,
       "resumable": true,
+      "chat": false,
+      "said": 0,
       "trainBits": 1.25,
       "valBits": 1.5,
       "note": "stopped at step 1234 of 50000; the rate is still 0.00299, not the schedule's end, 0.0003",
@@ -964,6 +1104,8 @@
       "step": 1234,
       "steps": 50000,
       "resumable": false,
+      "chat": false,
+      "said": 0,
       "trainBits": 1.25,
       "valBits": 1.5,
       "note": "",

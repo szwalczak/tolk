@@ -101,7 +101,8 @@ func (s *Session) Save(name string) error {
 // with the next number in Built, the checkpoint's log, and a note that names
 // the file and says why its run ended (note); the run joins the session's runs.
 // Resume continues it. Its ticks start after that step, since a checkpoint keeps
-// the points of its log but not the steps between them. It is allowed while
+// the points of its log but not the steps between them. A chat model that has not
+// diverged opens a conversation of no turns (talk.go). It is allowed while
 // Empty, Ready or Done. It returns an error for a name that checkName refuses,
 // and recipe.Resume's, and leaves the session as it was; or an error wrapping
 // ErrState.
@@ -119,6 +120,9 @@ func (s *Session) Load(name string) error {
 		m := newModel(x, c)
 		m.base, m.log, m.saved, m.diverged = from.Step, from.Log, from, last.Diverged()
 		m.note = fmt.Sprintf("loaded from %s: %s", name+ckptExt, note(last, x.Recipe.Steps, x.TC.LR))
+		if c.Chat != nil && !m.diverged {
+			m.talk = newTalk(m)
+		}
 		s.update(func() {
 			s.m, s.built = m, s.built+1
 			s.done(m)

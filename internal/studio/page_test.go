@@ -420,8 +420,9 @@ func kinds() [][2]string {
 // statuses' numbers are made up, but each is a status that a session can show
 // (consistent), among them a run stopped that can be resumed, phase 8's first
 // model on the stories loaded from its checkpoint (step 12 of
-// tasks/08-tinystories.md), and a GPT training on the GPU (Device); so are the
-// scores' losses, of which one is past ln V.
+// tasks/08-tinystories.md), a GPT training on the GPU (Device), and a chat model
+// that replies (step 5 of tasks/13-conversation.md); so are the scores' losses, of
+// which one is past ln V.
 func TestPageData(t *testing.T) {
 	srv := serve(t, newSession(t, testutil.CorpusDir(t, abText)))
 	_, _, presets, err := request(srv.Client(), "GET", srv.URL+"/api/presets", "")
@@ -433,12 +434,17 @@ func TestPageData(t *testing.T) {
 	fast.LR = 30
 	stories.Corpus, stories.Vocab, stories.Context, stories.Dropout, stories.Beta2, stories.WD = "tinystories", 4096, 256, 0, 0.95, 0.1
 	stories.Warmup, stories.Steps, stories.Accum, stories.Every, stories.Eval = 330, 3300, 4, 250, 524288
+	talks := recipe.Phase7()
+	talks.Corpus, talks.Base, talks.Vocab, talks.Context, talks.Emb, talks.Layers, talks.Heads = "oasst", recipe.BaseGPT2, 50260, 1024, 768, 12, 12
+	talks.Dropout, talks.Batch, talks.Accum, talks.Budget, talks.Eval, talks.LR, talks.Beta2, talks.WD = 0, 1, 1, 4096, 0, 3e-5, 0.95, 0
+	talks.Warmup, talks.Steps, talks.Every, talks.Clip = 28, 930, 31, 1
 	run := func(n int, r recipe.Recipe, note string, steps int, val float64) RunSummary {
 		return RunSummary{N: n, Recipe: r, Shape: r.Shape(), Command: commandLine(r, CPU), Note: note, Steps: steps, Val: val, ValBits: 1.5}
 	}
 	done := run(1, p4, "done: 50000 steps", 50000, 1.7689)
 	stopped := "stopped at step 1234 of 50000; the rate is still 0.00299, not the schedule's end, 0.0003"
 	diverged := "diverged at step 7: the minibatch loss is not finite"
+	tuned := "loaded from final.ckpt: stopped at step 620 of 930; the rate is still 1e-05, not the schedule's end, 3e-06"
 	loaded := "loaded from s27.ckpt: stopped at step 1000 of 3300; the rate is still 0.0025, not the schedule's end, 0.0003"
 	statuses := map[string]Status{
 		"empty": {State: Empty, Left: nan, Runs: []RunSummary{}},
@@ -463,6 +469,9 @@ func TestPageData(t *testing.T) {
 			Elapsed: 0.05, PerSec: 7 / 0.05, Left: nan, Baseline: 2.4547, Note: diverged,
 			Runs: []RunSummary{run(1, fast, diverged, 7, nan)}},
 	}
+	statuses["replying"] = Status{State: Replying, Built: 1, Recipe: &talks, Command: commandLine(talks, CPU), Params: 124442112, Step: 620, Steps: 930,
+		Last: &trainer.Point{Step: 620, Batch: 2, Train: 1.875, Val: 2.125, Norm: 1, MaxNorm: 2}, Left: nan, Baseline: nan, Note: tuned,
+		Chat: true, Said: 3, Runs: []RunSummary{run(1, talks, tuned, 620, 2.125)}}
 	for name, st := range statuses {
 		if st.Recipe != nil {
 			st.TrainBits, st.ValBits = 1.25, 1.5

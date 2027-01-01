@@ -200,7 +200,7 @@ func TestRoutes(t *testing.T) {
 		{"build, from a body of 1 MB", "POST", "/api/build", full, 200, "application/json", `"state":"ready"`, ""},
 		{"the status while ready", "GET", "/api/status", "", 200, "application/json",
 			`"command":"go run ./cmd/mlp -context 2 -emb 2 -hidden 4 -sched cosine -batch 8 -steps 1000000 -every 1000000",` +
-				`"params":41,"step":0,"steps":1000000,"resumable":false,"trainBits":`, ""},
+				`"params":41,"step":0,"steps":1000000,"resumable":false,"chat":false,"said":0,"trainBits":`, ""},
 		{"the end of that status", "GET", "/api/status", "", 200, "application/json",
 			`"note":"","err":"","runs":[],"last":null,"elapsed":0,"perSec":0,"left":null,`, ""},
 		{"a sample at step 0", "POST", "/api/sample", `{"prompt":"ą","n":5,"seed":1}`, 200, "application/json", `"step":0}`, ""},

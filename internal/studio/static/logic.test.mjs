@@ -248,7 +248,7 @@ const buttons = ["build", "train", "resume", "stop", "save", "load", "sample", "
 
 test("the buttons that each state allows are those of the server's needs, and Stop while training", () => {
   const states = new Set(Object.values(page.needs).flat());
-  assert.deepEqual([...states].sort(), ["done", "empty", "ready", "stopping", "training"]);
+  assert.deepEqual([...states].sort(), ["done", "empty", "ready", "replying", "stopping", "training"]);
   for (const state of states) {
     for (const action of buttons.filter((b) => b !== "stop")) {
       assert.equal(allows(state, action), page.needs[action].includes(state), `${action} while ${state}`);
@@ -274,7 +274,7 @@ test("a status enables what its state allows, and Resume only when the server sa
   assert.equal(enabled(ready, "save"), false);
   assert.equal(enabled(ready, "load"), true);
   for (const st of Object.values(page.statuses)) {
-    assert.equal(enabled(st, "gpt2"), true, `GPT-2 while ${st.state}: it needs no model of the session's`);
+    assert.equal(enabled(st, "gpt2"), st.state !== "replying", `GPT-2 while ${st.state}: it needs no model of the session's, but the owner's time`);
   }
 });
 
@@ -340,6 +340,9 @@ test("the run panel of a status in each state", () => {
   ]) {
     assert.deepEqual(runText(statuses[name]), want, name);
   }
+  // A chat model that replies is done with its run, and has no counted bigram.
+  assert.equal(runText(statuses.replying).state, "replying in the conversation");
+  assert.equal(runText(statuses.replying).baseline, "–");
   // A GPT training on the GPU (Device of studio.go).
   assert.equal(runText(statuses.gpt).command, "go run ./cmd/train -vocab 0 -emb 64 -dropout 0 -warmup 300 -steps 3000 -gpu");
   assert.equal(runText({...statuses.training, state: "stopping"}).state, "stopping: evaluating the last point");

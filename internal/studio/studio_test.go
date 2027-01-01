@@ -153,6 +153,21 @@ func hold(t *testing.T, s *Session) (release func()) {
 	return release
 }
 
+// closing calls Close, which waits for the owner, in a goroutine of its own, and
+// returns once the session is closed to every action. ended is closed when Close
+// has returned.
+func closing(s *Session) (ended <-chan struct{}) {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.Close()
+	}()
+	for s.allowed(compare) == nil { // in every state, until the session is closed
+		time.Sleep(time.Millisecond)
+	}
+	return done
+}
+
 // TestStatusBits: what 1 nat is in bits per byte, on a text whose val chunks
 // hold one byte per character, its train chunks 1.9 and its test chunks 1.5. So
 // val's is 1/ln 2, train's about 10/19 of that, on the sample that the log's
@@ -203,12 +218,15 @@ func checkStatusBits(t *testing.T, r recipe.Recipe) {
 // consistent returns an error unless st is a status that its state allows:
 // a recipe exactly when not Empty, no step and no point before training, the
 // steps done within the recipe's and the last point at most at them, a note
-// exactly when Done, with the last point at the steps done, a time left only
-// while Training, and finite, and a share of evaluation in [0, 1]; a list of
-// runs numbered from 1 in order, of which a Done model is the last, with its
-// command, note and steps (D15); and Resumable only for a Done model that has
-// steps left and has not diverged.
+// exactly when Done or Replying, with the last point at the steps done, a time
+// left only while Training, and finite, and a share of evaluation in [0, 1]; a
+// list of runs numbered from 1 in order, of which a Done model is the last, with
+// its command, note and steps (D15); Resumable only for a Done model that has
+// steps left and has not diverged; and a conversation only with a model Done or
+// Replying, a change of it only where there is one, and a reply only to a
+// question, which is a change.
 func consistent(st Status) error {
+	ended := st.State == Done || st.State == Replying // Done while it draws a reply
 	numbered := st.Runs != nil
 	for i, r := range st.Runs {
 		numbered = numbered && r.N == i+1
@@ -223,14 +241,17 @@ func consistent(st Status) error {
 		{st.State != Empty && st.State != Ready || st.Step == 0 && st.Last == nil && st.Elapsed == 0, "nothing of a run before it"},
 		{st.Step >= 0 && st.Step <= st.Steps || st.State == Empty, "steps done within the recipe's"},
 		{st.Last == nil || st.Last.Step <= st.Step, "the last point at most at the steps done"},
-		{(st.Note != "") == (st.State == Done), "a note exactly when done"},
-		{st.State != Done || st.Last != nil && st.Last.Step == st.Step, "a done run's last point at its steps"},
+		{(st.Note != "") == ended, "a note exactly when done"},
+		{!ended || st.Last != nil && st.Last.Step == st.Step, "a done run's last point at its steps"},
 		{math.IsNaN(st.Left) || st.State == Training && st.Left >= 0 && !math.IsInf(st.Left, 1), "a finite time left only while training"},
 		{st.Evaluating >= 0 && st.Evaluating <= 1, "a share of evaluation in [0, 1]"},
 		{numbered, "a list of runs numbered from 1 in order"},
-		{st.State != Done || n > 0 && st.Runs[n-1].Command == st.Command && st.Runs[n-1].Note == st.Note &&
+		{!ended || n > 0 && st.Runs[n-1].Command == st.Command && st.Runs[n-1].Note == st.Note &&
 			st.Runs[n-1].Steps == st.Step, "a done model the last of the runs"},
 		{!st.Resumable || st.State == Done && st.Step < st.Steps && !st.Last.Diverged(), "resumable only when done with steps left"},
+		{!st.Chat || ended && !st.Resumable, "a conversation only with a model that has ended its run, and that does not resume"},
+		{st.Said >= 0 && (st.Said == 0 || st.Chat), "changes of a conversation only where there is one"},
+		{st.State != Replying || st.Said > 0, "a reply only to a question"},
 	} {
 		if !c.ok {
 			return fmt.Errorf("status %+v (last %+v): want %s", st, st.Last, c.want)
@@ -678,8 +699,7 @@ func TestClose(t *testing.T) {
 	waiting := make(chan error, 1)
 	go func() { _, _, err := drawText(s, Ours, "ąb", 5, 1, nil); waiting <- err }()
 	time.Sleep(10 * time.Millisecond) // for the Sample to wait for the owner, which is held
-	closed := make(chan struct{})
-	go func() { s.Close(); close(closed) }()
+	closed := closing(s)
 	if err := <-waiting; !errors.Is(err, ErrState) || !strings.Contains(err.Error(), "closed") {
 		t.Errorf("a Sample that waited for the owner = %v, want ErrState: closed", err)
 	}
@@ -707,6 +727,30 @@ func TestClose(t *testing.T) {
 	}
 	if _, err := s.Score(Ours, "ąb"); !errors.Is(err, ErrState) {
 		t.Errorf("Score after Close = %v, want ErrState", err)
+	}
+}
+
+// TestCloseAsTrained: a Close that comes once the owner has taken a Train, and
+// before the session is Training, finds no run to stop; the run stops all the
+// same, within a step, and Close returns.
+func TestCloseAsTrained(t *testing.T) {
+	s, _ := built(t, long())
+	var closed <-chan struct{}
+	train := command{answer: make(chan error, 1), f: func() (func(), error) { // Train's, once it is allowed
+		closed = closing(s)
+		return s.begin(CPU)
+	}}
+	s.cmds <- train
+	if err := <-train.answer; err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-closed:
+	case <-time.After(timeout):
+		t.Fatalf("Close has not returned after %v", timeout)
+	}
+	if st := s.Status(); st.State != Done || st.Step > 1 || !strings.HasPrefix(st.Note, "stopped at step") {
+		t.Errorf("after Close: %s at step %d, %q; want a run stopped within a step", st.State, st.Step, st.Note)
 	}
 }
 

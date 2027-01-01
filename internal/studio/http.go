@@ -60,6 +60,12 @@ const eventGap = 250 * time.Millisecond
 //     /api/score takes {"model", "text"} and
 //     answers s.Score of it. The model is a Source: "gpt2" for GPT-2, and the
 //     session's model if left out (step 10 of tasks/10-gpt2.md).
+//   - GET /api/chat is {"turns"}: s.Talk(), the conversation with a chat model.
+//     POST /api/chat/say takes {"text", "seed", "temp", "topk", "topp"}, and
+//     /api/chat/again the same without the text; they answer with the reply as
+//     server-sent events, as it is drawn (stream). POST /api/chat/stop, which
+//     ends that reply, and /api/chat/new take no body, and answer with the
+//     status (D7 of tasks/13-conversation.md).
 //   - GET /chart/{name}.svg is s.Chart(name), and GET
 //     /chart/compare.svg?runs=1,3 s.Compare of the runs 1 and 3 (D15).
 //   - GET /log.csv is s.WriteCSV.
@@ -118,21 +124,17 @@ func Handler(s *Session) http.Handler {
 		status(w, s, nil)
 	})
 	mux.HandleFunc("POST /api/sample", func(w http.ResponseWriter, r *http.Request) {
-		plain := nn.Plain() // a setting left out is plain sampling's
 		q := struct {
-			Model  Source  `json:"model"`
-			Prompt string  `json:"prompt"`
-			N      int     `json:"n"`
-			Seed   uint64  `json:"seed"`
-			Temp   float64 `json:"temp"`
-			TopK   int     `json:"topk"`
-			TopP   float64 `json:"topp"`
-		}{Temp: plain.Temp, TopK: plain.TopK, TopP: plain.TopP}
+			Model  Source `json:"model"`
+			Prompt string `json:"prompt"`
+			N      int    `json:"n"`
+			drawing
+		}{drawing: plainDrawing()}
 		if err := decode(w, r, &q); err != nil {
 			fail(w, err)
 			return
 		}
-		d, err := s.Sample(q.Model, q.Prompt, q.N, q.Seed, &nn.Sampler{Temp: q.Temp, TopK: q.TopK, TopP: q.TopP})
+		d, err := s.Sample(q.Model, q.Prompt, q.N, q.Seed, q.sampler())
 		if err != nil {
 			fail(w, err)
 			return
@@ -154,6 +156,37 @@ func Handler(s *Session) http.Handler {
 			return
 		}
 		reply(w, http.StatusOK, sc)
+	})
+	mux.HandleFunc("GET /api/chat", func(w http.ResponseWriter, r *http.Request) {
+		reply(w, http.StatusOK, struct {
+			Turns []Turn `json:"turns"`
+		}{s.Talk()})
+	})
+	mux.HandleFunc("POST /api/chat/say", func(w http.ResponseWriter, r *http.Request) {
+		q := struct {
+			Text string `json:"text"`
+			drawing
+		}{drawing: plainDrawing()}
+		if err := decode(w, r, &q); err != nil {
+			fail(w, err)
+			return
+		}
+		stream(w, func(emit func(Event)) error { return s.Say(r.Context(), q.Text, q.Seed, q.sampler(), emit) })
+	})
+	mux.HandleFunc("POST /api/chat/again", func(w http.ResponseWriter, r *http.Request) {
+		q := plainDrawing()
+		if err := decode(w, r, &q); err != nil {
+			fail(w, err)
+			return
+		}
+		stream(w, func(emit func(Event)) error { return s.Again(r.Context(), q.Seed, q.sampler(), emit) })
+	})
+	mux.HandleFunc("POST /api/chat/stop", func(w http.ResponseWriter, r *http.Request) {
+		s.StopReply()
+		status(w, s, nil)
+	})
+	mux.HandleFunc("POST /api/chat/new", func(w http.ResponseWriter, r *http.Request) {
+		status(w, s, s.NewTalk())
 	})
 	mux.HandleFunc("GET /chart/{file}", func(w http.ResponseWriter, r *http.Request) {
 		file := r.PathValue("file")
@@ -177,6 +210,25 @@ func Handler(s *Session) http.Handler {
 	})
 	return guard(http.NewCrossOriginProtection().Handler(mux))
 }
+
+// drawing is the part of a request's body that says how its text is drawn: the
+// seed, and a sampler's settings.
+type drawing struct {
+	Seed uint64  `json:"seed"`
+	Temp float64 `json:"temp"`
+	TopK int     `json:"topk"`
+	TopP float64 `json:"topp"`
+}
+
+// plainDrawing returns the drawing that a body starts from, whose settings left
+// out are plain sampling's, 1, 0 and 1, and the seed 0.
+func plainDrawing() drawing {
+	plain := nn.Plain()
+	return drawing{Temp: plain.Temp, TopK: plain.TopK, TopP: plain.TopP}
+}
+
+// sampler returns d's settings, which it does not check.
+func (d drawing) sampler() *nn.Sampler { return &nn.Sampler{Temp: d.Temp, TopK: d.TopK, TopP: d.TopP} }
 
 // named answers an action of s that takes a checkpoint's name, Save or Load,
 // whose body is {"name"}, with the status after it.
@@ -333,6 +385,36 @@ func render(w http.ResponseWriter, contentType string, f func(io.Writer) error) 
 	w.Write(b.Bytes())
 }
 
+// stream answers with the events that draw gives its emit, each as it comes, as
+// server-sent events by their names (Event), or with draw's error, as fail has
+// it, which comes before any event (Session.Say). A write that fails is not
+// told: the client has gone then, and the end of its request's context ends the
+// reply.
+func stream(w http.ResponseWriter, draw func(emit func(Event)) error) {
+	startStream(w)
+	if err := draw(func(e Event) { send(w, e.event(), e) }); err != nil {
+		fail(w, err) // which answers in JSON
+	}
+}
+
+// startStream says that w's answer is a stream of server-sent events, which the
+// first send begins.
+func startStream(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+}
+
+// send writes an event to w at once, name with v in JSON as its data, and
+// returns an error once the client has gone.
+func send(w http.ResponseWriter, name string, v any) error {
+	fmt.Fprintf(w, "event: %s\ndata: ", name)
+	if err := json.NewEncoder(w).Encode(v); err != nil { // a line of JSON, then the blank line that ends the event
+		return err
+	}
+	io.WriteString(w, "\n")
+	return http.NewResponseController(w).Flush()
+}
+
 // events streams the status of s as server-sent events (D8): an event
 // "status" whose data is s.Status() in JSON, at once, and again after every
 // change, at least eventGap after the one before. A change that comes sooner
@@ -342,16 +424,10 @@ func render(w http.ResponseWriter, contentType string, f func(io.Writer) error) 
 func events(w http.ResponseWriter, r *http.Request, s *Session) {
 	changed, cancel := s.Subscribe() // before the first status, so that no change is missed
 	defer cancel()
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	rc, enc, done := http.NewResponseController(w), json.NewEncoder(w), r.Context().Done()
+	startStream(w)
+	done := r.Context().Done()
 	for {
-		io.WriteString(w, "event: status\ndata: ")
-		if enc.Encode(s.Status()) != nil { // a line of JSON, then the blank line that ends the event
-			return
-		}
-		io.WriteString(w, "\n")
-		if rc.Flush() != nil {
+		if send(w, "status", s.Status()) != nil {
 			return
 		}
 		next := time.After(eventGap)
