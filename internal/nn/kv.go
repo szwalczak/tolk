@@ -28,8 +28,10 @@ import (
 //
 // The positions it holds are consecutive, Start() … Start()+Len()−1, in
 // order: 0 … Len()−1 until a Drop, which forgets the oldest, so that a cache
-// rolls past its capacity (derivation 9 of tasks/11-modern.md). Column j of
-// Kᵀ and row j of V are position Start() + j.
+// rolls past its capacity (derivation 9 of tasks/11-modern.md). Keep forgets
+// the newest instead, so that a cache goes back to an earlier row and on from
+// there (derivation 1 of tasks/13-conversation.md). Column j of Kᵀ and row j
+// of V are position Start() + j.
 //
 // One KV holds one sequence of one layer: a model keeps one for each of its
 // blocks.
@@ -63,7 +65,7 @@ func (c *KV) Len() int { return c.n }
 
 // Start returns the position of the oldest that c holds, and of the next row
 // that Extend appends if c holds none: 0 after NewKV and Reset, and k more
-// after a Drop of k. The next row is at Start() + Len().
+// after a Drop of k. Keep leaves it. The next row is at Start() + Len().
 func (c *KV) Start() int { return c.start }
 
 // Reset empties c, Len 0 and Start 0, and keeps its memory for the next
@@ -103,6 +105,26 @@ func (c *KV) Drop(k int) {
 	}
 	c.start += k
 	c.resize(kept)
+}
+
+// Keep forgets all but the n oldest positions that c holds, the counterpart of
+// Drop: Len becomes n and Start stays, so the next row is at Start() + n. A
+// row's keys and values depend on the rows up to it and on none after it
+// (derivation 1 of tasks/13-conversation.md), so those kept are, to the bit,
+// what c held when it held n positions, and an Extend goes on from there with
+// other rows than the ones forgotten. So a cache passes from one text to
+// another that begins alike, and runs only what follows their common prefix.
+//
+// It moves no number, since the positions kept are at the front of their
+// buffers already, and allocates nothing: its cost is a few words a head,
+// whatever c holds.
+//
+// Panics, with nothing changed, unless 0 ≤ n ≤ Len().
+func (c *KV) Keep(n int) {
+	if n < 0 || n > c.n {
+		panic(fmt.Sprintf("nn: KV.Keep: %d of the %d positions held, want 0 ≤ n ≤ %d", n, c.n, c.n))
+	}
+	c.resize(n)
 }
 
 // resize sets Len to n, 0 ≤ n ≤ capacity: each head's Kᵀ becomes the first n

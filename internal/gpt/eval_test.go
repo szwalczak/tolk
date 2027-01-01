@@ -1195,8 +1195,8 @@ const warmSteps = 32
 //     draw, in ms/id. The caches are filled with the timer stopped, so the time
 //     and the allocations are the step's alone: a prefill, then warmSteps
 //     steps, as in a sample, where a step follows steps. These lines also
-//     report the caches' memory, 2·L·T·d float32s, as the heap counted it when
-//     the model's first range made them (cache-MB)
+//     report the cache's memory, 2·L·T·d float32s, as the heap counted it when
+//     NewCache made it (cache-MB)
 //   - prefill: the first id of a range after a prompt of n ids: the n rows
 //     through every block's Extend as one chunk, on every core, the last one
 //     through the head, and the draw, in ms/op and µs per row
@@ -1216,43 +1216,43 @@ func BenchmarkGenerate(b *testing.B) {
 				testutil.LongExperiment(b)
 			}
 			m := New(s.c, tensor.NewRNG(1))
+			m.transposeHead() // its buffer, which NewCache then fills again, out of the count
 			var before, after runtime.MemStats
 			runtime.ReadMemStats(&before)
-			m.restart() // the model's first range makes the caches
+			c := m.NewCache()
 			runtime.ReadMemStats(&after)
 			cacheMB := float64(after.TotalAlloc-before.TotalAlloc) / 1e6
-			m.transposeHead()
 			sampler, rng := nn.Plain(), tensor.NewRNG(3)
 			draw := func(y *tensor.Tensor) { sampler.Draw(m.next(y).Data, rng.Float64()) }
 			for _, n := range s.ns {
 				prompt := testutil.RandomText(tensor.NewRNG(2), n, s.c.V)
 				b.Run(fmt.Sprintf("n=%d/step", n), func(b *testing.B) {
 					fill := func() { // the caches hold the first n − 1 ids, the last of them put there by steps
-						m.restart()
+						c.clear()
 						steps := min(n-1, warmSteps)
 						if n-1 > steps {
-							m.extend(prompt[:n-1-steps])
+							c.extend(prompt[:n-1-steps])
 						}
 						for i := n - 1 - steps; i < n-1; i++ {
-							draw(m.extend(prompt[i : i+1]))
+							draw(c.extend(prompt[i : i+1]))
 						}
 					}
 					fill()
-					draw(m.extend(prompt[n-1:]))
+					draw(c.extend(prompt[n-1:]))
 					b.ReportAllocs()
 					for b.Loop() {
 						b.StopTimer()
 						fill()
 						b.StartTimer()
-						draw(m.extend(prompt[n-1:]))
+						draw(c.extend(prompt[n-1:]))
 					}
 					b.ReportMetric(msPerOp(b), "ms/id")
 					b.ReportMetric(cacheMB, "cache-MB")
 				})
 				b.Run(fmt.Sprintf("n=%d/prefill", n), func(b *testing.B) {
 					prefill := func() {
-						m.restart()
-						draw(m.extend(prompt))
+						c.clear()
+						draw(c.extend(prompt))
 					}
 					prefill()
 					for b.Loop() {

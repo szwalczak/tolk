@@ -58,10 +58,11 @@ func (m *Model) Adapters() []*nn.Param {
 // merged model is the model without LoRA of the same shape, whose outputs lie
 // within the noise floor of the unmerged model's (derivation 6 of
 // tasks/10b-gpu.md), and whose Params are the unmerged model's but the
-// adapters. It ends the last pass, so a Backward needs a Forward after it, and
-// it comes before a sample, as Grow does; the GPU's model of the unmerged
-// model then panics, since its parameters are fewer than it moved (D8 of
-// tasks/10b-gpu.md). A model without LoRA is left as it is.
+// adapters. It ends the last pass, so a Backward needs a Forward after it. It
+// comes before a sample, as Grow does, and a Cache made before it needs a Reset
+// after it. The GPU's model of the unmerged model then panics, since its
+// parameters are fewer than it moved (D8 of tasks/10b-gpu.md). A model without
+// LoRA is left as it is.
 func (m *Model) Merge() {
 	if m.Config.LoRA == 0 {
 		return

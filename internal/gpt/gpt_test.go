@@ -882,7 +882,7 @@ func TestInspect(t *testing.T) {
 			t.Fatalf("%s: %d traces, want %d", name, len(traces), c.L)
 		}
 
-		x, y := m.cut(ids, ends)
+		x, y := byHand.cut(ids, ends) // not m's, whose last Y is read below
 		pos := make([]int, len(x))
 		for k := range pos {
 			pos[k] = k % c.T
@@ -961,7 +961,8 @@ func TestInspectLeavesARun(t *testing.T) {
 }
 
 // TestBadInputPanics: Forward, Backward and LossGrad, each with its own message
-// where it checks for itself, and with nothing added.
+// where it checks for itself, and with nothing added. So is Backward after a
+// sample, and after a pass that refused its input.
 func TestBadInputPanics(t *testing.T) {
 	c := small(1)
 	newModel := func() *Model { return New(c, tensor.NewRNG(1)) }
@@ -998,14 +999,33 @@ func TestBadInputPanics(t *testing.T) {
 	g := newModel()
 	g.Forward(make([]uint16, 5), 5)
 	nn.Take(g.Generate(tensor.NewRNG(1), []uint16{1}, nil), 3)
-	testutil.MustPanicWith(t, "Backward after a sample", "gpt: Backward: no Forward before it, or a sample of Generate since", func() {
+	testutil.MustPanicWith(t, "Backward after a sample", "gpt: Backward: no Forward before it, or since then a sample of Generate", func() {
 		g.Backward(tensor.New(5, c.V))
 	})
 	noGradient("Backward after a sample", g)
 	g.Forward(make([]uint16, 5), 5)
 	g.Backward(tensor.New(5, c.V)) // a Forward makes it whole again
 
+	// A pass that refuses its ids has taken the buffer of the last Forward's, so
+	// a Backward would put that one's gradient into the rows of other ids.
 	ids := testutil.RandomText(tensor.NewRNG(2), 12, c.V)
+	for _, tt := range []struct {
+		name string
+		pass func(m *Model)
+	}{
+		{"Forward of an id of V", func(m *Model) { m.Forward([]uint16{1, uint16(c.V)}, 2) }},
+		{"Forward of no whole window", func(m *Model) { m.Forward(ids[:4], 3) }},
+		{"LogitsAt of an id of V", func(m *Model) { m.LogitsAt([]uint16{1, uint16(c.V)}, 2, nil) }},
+		{"LossGrad past the text's end", func(m *Model) { m.LossGrad(ids, []int{c.T, len(ids)}) }},
+		{"Generate after an id of V", func(m *Model) { nn.Take(m.Generate(tensor.NewRNG(1), []uint16{uint16(c.V)}, nil), 1) }},
+	} {
+		m := newModel()
+		m.Forward(ids[:5], 5)
+		testutil.MustPanic(t, tt.name, func() { tt.pass(m) })
+		testutil.MustPanicWith(t, "Backward after "+tt.name, "gpt: Backward: no Forward before it", func() { m.Backward(tensor.New(5, c.V)) })
+		noGradient("Backward after "+tt.name, m)
+	}
+
 	for _, tt := range []struct {
 		name, prefix string
 		ends         []int

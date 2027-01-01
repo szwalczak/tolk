@@ -324,7 +324,7 @@ func TestGenerateCost(t *testing.T) {
 			}
 			c := s.c
 			m := New(c, tensor.NewRNG(1))
-			m.transposeHead()
+			cache := m.NewCache()
 			sampler, rng := nn.Plain(), tensor.NewRNG(3)
 			for _, n := range []int{costSteps, c.T} {
 				lo := n - costSteps // the ids of the prefill
@@ -333,9 +333,9 @@ func TestGenerateCost(t *testing.T) {
 				var took time.Duration // these three are the steps', without the prefills'
 				var bytesTaken, allocs uint64
 				round := func() {
-					m.restart()
+					cache.clear()
 					if lo > 0 {
-						m.extend(prompt[:lo])
+						cache.extend(prompt[:lo])
 					}
 					one[0] = prompt[lo]
 					var m0, m1 runtime.MemStats
@@ -343,7 +343,7 @@ func TestGenerateCost(t *testing.T) {
 					start := time.Now()
 					pprof.SetGoroutineLabels(step)
 					for range costSteps {
-						one[0] = uint16(sampler.Draw(m.next(m.extend(one)).Data, rng.Float64()))
+						one[0] = uint16(sampler.Draw(m.next(cache.extend(one)).Data, rng.Float64()))
 					}
 					pprof.SetGoroutineLabels(context.Background())
 					took += time.Since(start)
@@ -529,7 +529,8 @@ func TestEvalCost(t *testing.T) {
 			nn.SoftmaxCrossEntropy(tensor.FromSlice(z.Data[k*c.V:(k+1)*c.V], 1, c.V), []int{target}, nil, nil)
 		}
 	})
-	prefill := best(reps, func() { m.restart(); m.extend(ids[:c.T]) })
+	cache := m.NewCache()
+	prefill := best(reps, func() { cache.clear(); cache.extend(ids[:c.T]) })
 	flops := func(d time.Duration) float64 { return 2 * float64(s*c.D*c.V) / d.Seconds() / 1e9 }
 	t.Logf("  the parts: the stream %.0f ms (Extend's prefill %.0f), Hᵀ %.0f, the head's product of %d rows %.0f (%.0f GFLOPS), the cross-entropy %.0f by Loss, %.0f by AppendLosses and %.0f a row at a time",
 		ms(stream), ms(prefill), ms(transpose), s, ms(head), flops(head), ms(ce), ms(ceAppend), ms(ceRows))
@@ -550,15 +551,14 @@ func ms(d time.Duration) float64 { return d.Seconds() * 1000 }
 const gqaSteps = 16
 
 // TestGQACacheCost: what G heads of keys and values buy a sample at GPT-2's
-// shape (step 11 of tasks/11-modern.md, derivation 8): the cache's memory,
-// and the time of a cached step, for G = 12 (GPT-2's), 4 and 1, with random
-// weights, on every core, as cmd/sample runs. The caches' memory is what the
-// model's first range allocates, which must be derivation 8's 2·L·T·G·d_h
-// float32s to 1%. A round fills the caches by a prefill of n − gqaSteps ids,
-// then takes gqaSteps steps, at windows of n − 15 … n, timed alone, as
-// TestGenerateCost does, for n = 64, 512 and T. The best of three rounds
-// counts. Under LLM_LONG, since each model holds 1 GB with its gradients:
-// about a minute.
+// shape (step 11 of tasks/11-modern.md, derivation 8): the cache's memory, and
+// the time of a cached step, for G = 12 (GPT-2's), 4 and 1, with random
+// weights, on every core, as cmd/sample runs. The cache's memory is what
+// NewCache allocates, which must be derivation 8's 2·L·T·G·d_h float32s to 1%.
+// A round fills the caches by a prefill of n − gqaSteps ids, then takes
+// gqaSteps steps, at windows of n − 15 … n, timed alone, as TestGenerateCost
+// does, for n = 64, 512 and T. The best of three rounds counts. Under
+// LLM_LONG, since each model holds 1 GB with its gradients: about a minute.
 func TestGQACacheCost(t *testing.T) {
 	testutil.LongExperiment(t)
 	rows := []string{"G     cache (MB)  bytes of the weights (MB)  ms a step at n = 64     512    1024"}
@@ -566,16 +566,16 @@ func TestGQACacheCost(t *testing.T) {
 		c := gpt2Shape
 		c.KVHeads = g
 		m := New(c, tensor.NewRNG(1))
+		m.transposeHead() // its buffer, which NewCache then fills again, out of the count
 		var before, after runtime.MemStats
 		runtime.ReadMemStats(&before)
-		m.restart() // the model's first range makes the caches
+		cache := m.NewCache()
 		runtime.ReadMemStats(&after)
 		heads, cols := c.KV()
 		got, want := float64(after.TotalAlloc-before.TotalAlloc), float64(4*2*c.L*c.T*cols)
 		if !(math.Abs(got-want) <= 0.01*want) {
 			t.Errorf("G = %d: the caches took %.0f bytes, want 2·L·T·G·d_h float32s, %.0f", heads, got, want)
 		}
-		m.transposeHead()
 		sampler, rng := nn.Plain(), tensor.NewRNG(3)
 		row := fmt.Sprintf("%-4d  %10.1f  %25.1f", heads, got/1e6, float64(4*m.NumParams())/1e6)
 		for _, n := range []int{64, 512, c.T} {
@@ -583,12 +583,12 @@ func TestGQACacheCost(t *testing.T) {
 			prompt := testutil.RandomText(tensor.NewRNG(2), lo+1, c.V)
 			one, took := make([]uint16, 1), time.Duration(math.MaxInt64)
 			for range 3 {
-				m.restart()
-				m.extend(prompt[:lo])
+				cache.clear()
+				cache.extend(prompt[:lo])
 				one[0] = prompt[lo]
 				start := time.Now()
 				for range gqaSteps {
-					one[0] = uint16(sampler.Draw(m.next(m.extend(one)).Data, rng.Float64()))
+					one[0] = uint16(sampler.Draw(m.next(cache.extend(one)).Data, rng.Float64()))
 				}
 				took = min(took, time.Since(start))
 			}

@@ -17,7 +17,8 @@
 // chat model's draws (phase 12, tasks/12-finetune.md), and a low-rank update
 // beside a Linear, which a fine-tune by LoRA trains and then merges into W
 // (LoRA, Linear.Merge, lora.go), with its fine-tune (D14 and derivation 7
-// there).
+// there). A cache that goes back to an earlier row (KV.Keep) came with the
+// turns of a conversation (phase 13, tasks/13-conversation.md).
 //
 // Conventions:
 //   - Tensors are float32. Sums that a loss or a probability depends on run in

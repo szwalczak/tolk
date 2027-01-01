@@ -196,6 +196,22 @@ func TestRoll(t *testing.T) {
 	t.Logf("the worst |Roll − band|/Δ: %.3f; at L = 1 |Roll − window|/Δ: %.3f; at L ≥ 2 the nearest window, in the band's Δ: %.3g", worstBand, worstWindow, nearest)
 }
 
+// TestRollAmongPasses: a pass that leaves the model's own cache alone, between
+// two ids of a Roll, leaves its ids and their logits as they were, to the bit,
+// before T and past it.
+func TestRollAmongPasses(t *testing.T) {
+	c := rope(cacheConfig(2))
+	m := New(c, tensor.NewRNG(1))
+	prompt, n := testutil.RandomText(tensor.NewRNG(2), c.T-4, c.V), 2*c.T
+	roll := func() iter.Seq[uint16] { return m.Roll(tensor.NewRNG(3), prompt, nil) }
+	want, logits := rolled(m, roll(), n)
+	for _, p := range otherPasses(m) {
+		if ids, z := rolled(m, among(roll(), p), n); !slices.Equal(ids, want) || !testutil.SameBits(z, logits) {
+			t.Errorf("with %s between two ids Roll draws %v, want %v, or their logits differ", p.name, ids, want)
+		}
+	}
+}
+
 // TestRollLosses is RollLosses' contract, on the models of rollConfigs: for a
 // text of 4T ids, positions 1 … T are Losses', to the bit, and past T each is
 // the loss of Roll's logits for the same text, to the bit. The text is Roll's

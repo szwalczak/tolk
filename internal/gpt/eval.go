@@ -357,8 +357,8 @@ func (m *Model) Sample(rng *tensor.RNG, prompt []uint16, n int, s *nn.Sampler) [
 //   - a step: each id drawn runs through them as one row, at the next position
 //     of the window, and the next id is drawn from its logits
 //   - a shift: when an id is drawn from a full window of T ids, the window
-//     becomes its last T − S ids and that id, S = T/2 (1 at T = 1), and a
-//     prefill of those T − S + 1 ids fills the cache again. A learned table of
+//     becomes its last T − S ids and that id, S = T/2 (1 at T = 1), and those
+//     T − S + 1 ids run from position 0 again. A learned table of
 //     positions leaves nothing of the cache valid when the window moves
 //     (derivation 8), so past T an id's context is T − S + 1 to T ids, where
 //     Sample's is T (D7). With RoPE the keys of the first block would stay
@@ -366,6 +366,11 @@ func (m *Model) Sample(rng *tensor.RNG, prompt []uint16, n int, s *nn.Sampler) [
 //     the window (derivation 9 of tasks/11-modern.md), so a shift works the
 //     same, from position 0 again. Roll keeps them instead, as a band of
 //     attention
+//
+// The cache is the model's own, emptied at the start of each range. A Cache of
+// the caller's (NewCache) draws the same ids and keeps its rows from one range
+// to the next, for prompts that begin alike, such as the turns of a
+// conversation (D3 of tasks/13-conversation.md).
 //
 // Contract:
 //   - the logits of each id are the last row of Forward over its window, to the
@@ -378,10 +383,11 @@ func (m *Model) Sample(rng *tensor.RNG, prompt []uint16, n int, s *nn.Sampler) [
 //   - prompt is copied when Generate is called, so the caller may change it
 //   - each id yielded has consumed one value of rng.Float64, and the range
 //     draws none after the id at which the caller stops
-//   - while a range runs, it holds the model's buffers and its caches: a pass
-//     of any kind, or a change to the weights, in between two ids makes the
-//     rest of the sample undefined. A Backward after a range panics until the
-//     next Forward
+//   - while a range runs, it holds the model's own cache: a range of Roll, a
+//     RollLosses, or a change to the weights in between two ids makes the rest
+//     of the sample undefined. Any other pass leaves it as it was, and another
+//     range of Generate costs it the rows of its window again. A Backward after
+//     a range panics until the next Forward
 //   - once a range has filled its window and shifted once, a step and a shift
 //     allocate no tensor: what is left is the closures of the parallel loops
 //     (D10 of tasks/08-tinystories.md)
@@ -390,111 +396,16 @@ func (m *Model) Sample(rng *tensor.RNG, prompt []uint16, n int, s *nn.Sampler) [
 // called; and in the range as Sample does.
 func (m *Model) Generate(rng *tensor.RNG, prompt []uint16, s *nn.Sampler) iter.Seq[uint16] {
 	mustContinue("Generate", prompt, s)
-	return m.generate(rng, prompt, s, max(m.Config.T/2, 1))
+	return m.generate(rng, prompt, s, m.Config.shift())
 }
 
-// mustContinue panics, naming the method, unless prompt holds at least one id
-// and s passes Check: what Generate and Roll refuse when they are called.
-func mustContinue(method string, prompt []uint16, s *nn.Sampler) {
-	if len(prompt) == 0 {
-		panic("gpt: " + method + ": a prompt of 0 ids, want at least 1")
-	}
-	if err := s.Check(); err != nil {
-		panic("gpt: " + method + ": " + err.Error())
-	}
-}
-
-// rolls is the shift of generate that rolls the caches (Roll) instead of
-// moving the window.
-const rolls = 0
-
-// generate is the loop of Generate and of Roll, for a prompt of at least one
-// id and an s that passes Check, whose window moves by shift ids,
-// 1 ≤ shift ≤ T, each time it is full (D7 of tasks/09-inference.md), or
-// whose caches roll at shift = rolls, a model with RoPE (Roll). At shift = 1
-// every window past T is Sample's, so its ids are Sample's at any length. It
-// copies the last T ids of prompt, and draws through one nn.Plain for a nil
-// s, as windows does. The window of ids is each range's own: the ids whose
-// keys and values the caches hold.
+// generate is Cache.generate through the model's own cache, emptied at the
+// start of each range, with Hᵀ made there from the weights as they are: the
+// ranges of Generate, at its shift, and of Roll, at shift = rolls. It copies
+// the last T ids of prompt.
 func (m *Model) generate(rng *tensor.RNG, prompt []uint16, s *nn.Sampler, shift int) iter.Seq[uint16] {
-	t := m.Config.T
-	start := slices.Clone(prompt[max(len(prompt)-t, 0):])
-	if s == nil {
-		s = nn.Plain()
-	}
-	return func(yield func(uint16) bool) {
-		window := append(make([]uint16, 0, t), start...)
-		m.transposeHead()
-		m.restart()
-		z := m.next(m.extend(window)) // the prefill
-		for {
-			id := uint16(s.Draw(z.Data, rng.Float64())) // an id below V ≤ dataset.MaxVocab
-			if !yield(id) {
-				return
-			}
-			if len(window) < t { // a step
-				window = append(window, id)
-				z = m.next(m.extend(window[len(window)-1:]))
-				continue
-			}
-			if shift == rolls { // a step after the caches forget the oldest
-				window = append(append(window[:0], window[1:]...), id)
-				m.forget()
-				z = m.next(m.extend(window[t-1:]))
-				continue
-			}
-			window = append(append(window[:0], window[shift:]...), id) // a shift
-			m.restart()
-			z = m.next(m.extend(window))
-		}
-	}
-}
-
-// restart empties the caches for a new window. The model's first sample makes
-// them, one per block, of capacity T, each of the G heads of keys and values
-// of the block's attention (derivation 8 of tasks/11-modern.md):
-// 2·L·T·G·d_h numbers in all.
-func (m *Model) restart() {
-	if m.kv == nil {
-		heads, cols := m.Config.KV()
-		for range m.Blocks {
-			m.kv = append(m.kv, nn.NewKV(cols, heads, m.Config.T))
-		}
-	}
-	for _, c := range m.kv {
-		c.Reset()
-	}
-}
-
-// extend runs r ids of one sequence through the model at the positions
-// n₀ … n₀+r−1 after the n₀ whose keys and values the caches hold, n₀ + r ≤ T,
-// and returns their Y (r×d), LN_f's tensor (D6 of tasks/09-inference.md): stream
-// a few rows at a time, with every block's Extend and without masks. The
-// embedding adds P[n₀ …], the rows' places in the window, or with RoPE each
-// attention turns its rows at their positions in the sequence, after those its
-// cache holds: n₀ … until a roll, and past T after it (nn.KV.Start). It leaves
-// no Forward to go back through, as Attention.Extend does, so Backward panics
-// until the next Forward.
-func (m *Model) extend(ids []uint16) *tensor.Tensor {
-	n0 := m.kv[0].Len()
-	m.pos = m.pos[:0]
-	for k := range ids {
-		m.pos = append(m.pos, n0+k)
-	}
-	x := m.embed(m.ints(ids), m.pos)
-	for l, b := range m.Blocks {
-		x = b.Extend(x, m.kv[l])
-	}
-	m.y = nil
-	return m.Norm.Forward(x, true) // a GPT's norms ignore the mode
-}
-
-// forget makes every block's cache forget its oldest position (nn.KV.Drop):
-// a roll, which a model with RoPE takes before each id past T.
-func (m *Model) forget() {
-	for _, c := range m.kv {
-		c.Drop(1)
-	}
+	start := slices.Clone(m.Config.tail(prompt))
+	return func(yield func(uint16) bool) { m.restart().generate(rng, start, s, shift, yield) }
 }
 
 // Roll is Generate with a cache that rolls, for a model with RoPE (step 12 and
@@ -529,8 +440,10 @@ func (m *Model) forget() {
 //     closures of the parallel loops, as in Generate, and the Rotary's table,
 //     which grows by a position a roll, as append grows a slice
 //   - otherwise as Generate: H is transposed at the start of each range,
-//     prompt is copied, each id consumes one rng.Float64, and a range holds
-//     the model's buffers and caches while it runs
+//     prompt is copied, and each id consumes one rng.Float64. A range holds
+//     the model's own cache while it runs: another of Generate or Roll, a
+//     RollLosses, or a change to the weights in between two ids makes the rest
+//     undefined, and any other pass leaves it as it was
 //
 // Panics unless the model has RoPE, since a learned table of positions has no
 // row past T, and as Generate does.
@@ -573,15 +486,14 @@ func (m *Model) RollLosses(ids []uint16) []float64 {
 		panic(fmt.Sprintf("gpt: RollLosses: %d ids, want at least 2: a position to score, and an id before it", len(ids)))
 	}
 	t := min(m.Config.T, len(ids)-1)
-	m.transposeHead() // for the prefill and the steps
-	m.restart()
-	z := m.head(m.extend(ids[:t])) // the prefill: every row scores the position after it
+	c := m.restart()
+	z := m.head(c.run(ids[:t])) // the prefill: every row scores the position after it
 	m.targets = dataset.AppendInts(m.targets[:0], ids[1:t+1])
 	losses := m.ce.AppendLosses(make([]float64, 0, len(ids)-1), z, m.targets)
-	for p := t; p < len(ids)-1; p++ { // the row of ids[p] scores position p + 1
-		m.forget()
+	for p := t; p < len(ids)-1; p++ { // past T = t, the row of ids[p] scores position p + 1
+		c.forget()
 		m.targets = append(m.targets[:0], int(ids[p+1]))
-		losses = m.ce.AppendLosses(losses, m.next(m.extend(ids[p:p+1])), m.targets)
+		losses = m.ce.AppendLosses(losses, m.next(c.run(ids[p+1-t:p+1])), m.targets)
 	}
 	return losses
 }
@@ -602,7 +514,7 @@ func (m *Model) mustRoll(method string) {
 // so that a plain sample does not allocate the sampler's scratch at every id.
 func (m *Model) windows(rng *tensor.RNG, prompt []uint16, s *nn.Sampler) iter.Seq[uint16] {
 	t := m.Config.T
-	start := slices.Clone(prompt[max(len(prompt)-t, 0):])
+	start := slices.Clone(m.Config.tail(prompt))
 	if s == nil {
 		s = nn.Plain()
 	}

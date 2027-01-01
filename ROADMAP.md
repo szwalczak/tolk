@@ -138,7 +138,7 @@ byte, phase 8's M at 0.79) and conversation, which GPT-2 has none of.
 | 12 | Fine-tuning                            | SFT, chat format                                   | ✅      |
 | 12b | CUDA on Windows *(side phase)*        | Phase 10b's GPU work on an NVIDIA card, no cgo     | ✅      |
 | 12c | The optimizer along the symmetries *(research side phase)* | What AdamW does where the loss cannot see; a horizontal AdamW | ✅ |
-| 13 | Conversation                           | Turns with the fine-tuned model, in the studio     | ⬜      |
+| 13 | Conversation                           | Turns with the fine-tuned model, in the studio     | 🟨      |
 | 14 | A conversation on the desktop          | A panel in macOS's menu bar: WebKit, no cgo        | ⬜      |
 | 15 | Releasing a model with its app         | An `.app` with a model and its model card          | ⬜      |
 | 15b | Llama's layout, from SmolLM2 *(optional side phase)* | Phase 11's options checked by trained weights | ⬜ |

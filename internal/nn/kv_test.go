@@ -351,6 +351,77 @@ func TestKVDrop(t *testing.T) {
 	}
 }
 
+// TestKVKeep is Keep's contract (derivation 1 of tasks/13-conversation.md). A
+// layer of 4 heads and one of 4 heads of queries over 2 of keys and values,
+// with a Rotary and without, fill a cache of 6 positions, from position 0 and
+// after a Drop of 2, and Keep leaves k = 0, 1, 3 and all 6:
+//   - Len is k and Start is as it was, and the kept keys and values are those
+//     of the first k positions held, to the bit
+//   - an Extend then goes on with other rows than the ones forgotten: its Y,
+//     and every key and value held after it, are those of a cache that held the
+//     k positions alone and never saw the others, to the bit
+//   - it allocates nothing
+func TestKVKeep(t *testing.T) {
+	const n, capacity, d = 6, 9, extendD
+	for _, heads := range [][2]int{{4, 4}, {4, 2}} {
+		for _, k := range []int{0, 1, 3, n} {
+			for _, rope := range []bool{false, true} {
+				for _, drop := range []int{0, 2} {
+					name := fmt.Sprintf("%d heads, %d of keys and values, RoPE %t, after Drop(%d), Keep(%d)", heads[0], heads[1], rope, drop, k)
+					a, x, _ := newTestGQA(73, 1, drop+n, d, heads[0], heads[1], extendStd)
+					_, other, _ := newTestGQA(74, 1, capacity, d, heads[0], heads[1], extendStd)
+					dh := d / heads[0]
+					if rope {
+						a.Rotary = NewRotary(dh)
+					}
+					hold := func(rows int) *KV { // the first rows of x, the first drop of them forgotten
+						c := NewKV(heads[1]*dh, heads[1], capacity)
+						if drop+rows > 0 {
+							a.Extend(rowsOf(x, 0, drop+rows), c)
+						}
+						c.Drop(drop)
+						return c
+					}
+					same := func(when string, c, want *KV) {
+						if c.Start() != want.Start() || c.Len() != want.Len() {
+							t.Fatalf("%s: %s: Start %d and Len %d, want %d and %d", name, when, c.Start(), c.Len(), want.Start(), want.Len())
+						}
+						for g := range heads[1] {
+							for i := range c.Len() {
+								if !testutil.SameBits(keyOf(c, g, i), keyOf(want, g, i)) {
+									t.Errorf("%s: %s: head %d holds another key at column %d", name, when, g, i)
+								}
+							}
+							if !testutil.SameBits(c.v[g].Data, want.v[g].Data) {
+								t.Errorf("%s: %s: head %d holds other values", name, when, g)
+							}
+						}
+					}
+					c, want := hold(n), hold(k)
+					c.Keep(k)
+					same("kept", c, want)
+					for _, r := range [][2]int{{0, 2}, {2, 3}} { // two rows, and one
+						rows := rowsOf(other, r[0], r[1])
+						got := clone(a.Extend(rows, c))
+						if y := a.Extend(rows, want); !testutil.SameBits(got.Data, y.Data) {
+							t.Errorf("%s: rows %d … %d after it give Y = %v, want %v", name, r[0], r[1]-1, got, y)
+						}
+					}
+					same("gone on", c, want)
+				}
+			}
+		}
+	}
+
+	c := NewKV(d, 2, 4)
+	if allocs := testing.AllocsPerRun(10, func() {
+		c.resize(4)
+		c.Keep(2)
+	}); allocs != 0 {
+		t.Errorf("a Keep allocates %v times", allocs)
+	}
+}
+
 // BenchmarkKVDrop times a Drop of 1 from a full cache of one layer (step 12
 // of tasks/11-modern.md): the move of its kept keys and values, 2·(T − 1)·d
 // numbers, at the layer shapes of the wider M (d = 256, 8 heads, T = 256) and
@@ -482,8 +553,9 @@ func TestKVBadInputPanics(t *testing.T) {
 	a.Extend(x, full)
 	for _, k := range []int{-1, 4} {
 		testutil.MustPanicWith(t, fmt.Sprintf("Drop(%d) of 3", k), "nn: KV.Drop", func() { full.Drop(k) })
+		testutil.MustPanicWith(t, fmt.Sprintf("Keep(%d) of 3", k), "nn: KV.Keep", func() { full.Keep(k) })
 		if full.Len() != 3 || full.Start() != 0 {
-			t.Errorf("a refused Drop(%d) left Len %d and Start %d", k, full.Len(), full.Start())
+			t.Errorf("a refused Drop(%d) or Keep(%d) left Len %d and Start %d", k, k, full.Len(), full.Start())
 		}
 	}
 	a.Rotary = NewRotary(2 * d / heads) // the columns of two heads

@@ -28,8 +28,9 @@ import (
 // The parameters stay the same *nn.Param, with new tensors of the new shape,
 // so Grow comes before anything that holds their numbers or shapes: an
 // optimizer's moments, the GPU's model (whose passes then panic, D8 of
-// tasks/10b-gpu.md), and a sample of Generate, which reads the head of its
-// start. It ends the last pass, so a Backward needs a Forward after it.
+// tasks/10b-gpu.md), a sample of Generate, which reads the head of its start,
+// and a Cache, which needs a Reset after it. It ends the last pass, so a
+// Backward needs a Forward after it.
 //
 // Panics unless k ≥ 1 and the grown Config passes Check, which holds V + k to
 // dataset.MaxVocab, before anything changes.
