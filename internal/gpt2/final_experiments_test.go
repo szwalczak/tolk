@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -82,18 +83,27 @@ type prompt struct {
 	replyIDs    int
 }
 
+// decoded returns the conversations spans of c's ids, as tmpl decodes them. It
+// fails t for one that does not decode.
+func decoded(t *testing.T, c *recipe.Corpus, tmpl *chat.Template, spans []dataset.Range) []chat.Conversation {
+	t.Helper()
+	convs := make([]chat.Conversation, len(spans))
+	for k, span := range spans {
+		var err error
+		if convs[k], err = tmpl.Decode(c.IDs[span.Lo:span.Hi]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return convs
+}
+
 // firstTurns returns the first user's turn and the true reply to it of each
-// of the conversations spans of c's ids, as tmpl decodes them. It fails t
-// for a conversation that does not decode, or that does not start with an
-// exchange (the run's cut keeps one).
+// of the conversations spans of c's ids (decoded). It fails t for a
+// conversation that does not start with an exchange (the run's cut keeps one).
 func firstTurns(t *testing.T, c *recipe.Corpus, tmpl *chat.Template, spans []dataset.Range) []prompt {
 	t.Helper()
 	ps := make([]prompt, len(spans))
-	for k, span := range spans {
-		conv, err := tmpl.Decode(c.IDs[span.Lo:span.Hi])
-		if err != nil {
-			t.Fatal(err)
-		}
+	for k, conv := range decoded(t, c, tmpl, spans) {
 		if len(conv) < 2 || conv[0].Role != chat.User || conv[1].Role != chat.Assistant {
 			t.Fatalf("conversation %d does not start with an exchange", k)
 		}
@@ -151,33 +161,41 @@ type drawn struct {
 // goroutines cannot share and a file need not hold.
 func setting(s nn.Sampler) nn.Sampler { return nn.Sampler{Temp: s.Temp, TopK: s.TopK, TopP: s.TopP} }
 
+// onCopies calls do(m, i) once for each i of 0 … n−1, in the order of i, on the
+// models ms at once, copies of one model (copies), each one call at a time. It
+// returns when every call has.
+func onCopies(ms []*gpt.Model, n int, do func(m *gpt.Model, i int)) {
+	next := make(chan int)
+	var wg sync.WaitGroup
+	for _, m := range ms {
+		wg.Go(func() {
+			for i := range next {
+				do(m, i)
+			}
+		})
+	}
+	for i := range n {
+		next <- i
+	}
+	close(next)
+	wg.Wait()
+}
+
 // drawAll returns the reply to each of tasks by chat.Draw: from its prompt,
-// with a generator of its seed, by the setting s, until f's end or the full
-// window. The models ms, copies of one model (copies), draw at once, each one
-// task at a time with a Sampler of its own (setting), whose scratch serves its
-// draws.
+// with a generator of its seed and a Sampler of its own at the setting s
+// (setting), until f's end or the full window. The models ms, copies of one
+// model, draw at once (onCopies).
 //
 // Contract: the replies are those of one model drawing the tasks in order, to
 // the bit: a draw reads its own generator and its model's weights, and the
 // bits of a step do not depend on the workers of its loops (phase 8).
 func drawAll(ms []*gpt.Model, f chat.Format, tasks []task, s nn.Sampler) []drawn {
 	out := make([]drawn, len(tasks))
-	next := make(chan int)
-	var wg sync.WaitGroup
-	for _, m := range ms {
-		wg.Go(func() {
-			sampler := setting(s)
-			for i := range next {
-				ids, stop := chat.Draw(m, f, tensor.NewRNG(tasks[i].seed), tasks[i].ids, m.Config.T-len(tasks[i].ids), &sampler)
-				out[i] = drawn{ids, stop}
-			}
-		})
-	}
-	for i := range tasks {
-		next <- i
-	}
-	close(next)
-	wg.Wait()
+	onCopies(ms, len(tasks), func(m *gpt.Model, i int) {
+		sampler := setting(s)
+		ids, stop := chat.Draw(m, f, tensor.NewRNG(tasks[i].seed), tasks[i].ids, m.Config.T-len(tasks[i].ids), &sampler)
+		out[i] = drawn{ids, stop}
+	})
 	return out
 }
 
@@ -250,12 +268,15 @@ func (rf replyFile) took() time.Duration {
 }
 
 // fileReply is one reply drawn: its prompt's index in the list and its
-// generator's seed; its ids without its end, and how many of them are special
-// ids that its text leaves out; whether it stopped, by the end of its turn
-// or of the text, before the window filled, and how (chat.Stop); its text.
+// generator's seed; the room that its prompt left it, of a reply in a
+// conversation (talkReplies); its ids without its end, and how many of them
+// are special ids that its text leaves out; whether it stopped, by the end of
+// its turn or of the text, before the window filled, and how (chat.Stop); its
+// text.
 type fileReply struct {
 	Prompt  int    `json:"prompt"`
 	Seed    uint64 `json:"seed"`
+	Room    int    `json:"room,omitempty"`
 	IDs     int    `json:"ids"`
 	Special int    `json:"special,omitempty"`
 	Stopped bool   `json:"stopped"`
@@ -291,9 +312,9 @@ func readReplies(path, from string, s nn.Sampler, tasks []task) (replyFile, bool
 
 // replies returns sp's replies to tasks by the setting s: read back from
 // path + ".json" if it holds them, or else drawn (drawAll) and written there
-// through a .part file (cli.ReplaceFile), after a text beside it,
-// path + ".txt", of each prompt of ps, the reply (▸) and the true reply (▹).
-// It fails t with readReplies' errors and those of decoding and writing.
+// (writeReplies), with a text of each prompt of ps, the reply (▸) and the true
+// reply (▹). It fails t with readReplies' errors and those of decoding and
+// writing.
 func replies(t *testing.T, path string, sp *speaker, s nn.Sampler, tasks []task, ps []prompt) replyFile {
 	t.Helper()
 	if rf, ok, err := readReplies(path+".json", sp.name, s, tasks); err != nil {
@@ -317,14 +338,22 @@ func replies(t *testing.T, path string, sp *speaker, s nn.Sampler, tasks []task,
 		fmt.Fprintf(&out, "%d. %v after %d ids, seed %d (the prompt %d ids, the true reply %d)\n%s\n▸%s\n▹%s\n\n",
 			tk.prompt+1, d.stop, len(d.ids), tk.seed, len(tk.ids), p.replyIDs, p.user, text, p.reply)
 	}
+	writeReplies(t, path, rf, out.String())
+	return rf
+}
+
+// writeReplies writes the replies rf into path + ".json" through a .part file
+// (writeJSON), after text, the same to read, into path + ".txt", in a directory
+// that it makes. It fails t with the errors of writing.
+func writeReplies(t *testing.T, path string, rf replyFile, text string) {
+	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path+".txt", []byte(out.String()), 0o644); err != nil {
+	if err := os.WriteFile(path+".txt", []byte(text), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	writeJSON(t, path+".json", rf)
-	return rf
 }
 
 // writeJSON writes v as indented JSON into path through a .part file
@@ -471,16 +500,11 @@ type sweepResult struct {
 }
 
 // wordsOf returns the words (recipe.Words) of every turn of the
-// conversations spans of c's ids, as tmpl decodes them. It fails t for a
-// conversation that does not decode.
+// conversations spans of c's ids (decoded).
 func wordsOf(t *testing.T, c *recipe.Corpus, tmpl *chat.Template, spans []dataset.Range) map[string]bool {
 	t.Helper()
 	seen := map[string]bool{}
-	for _, span := range spans {
-		conv, err := tmpl.Decode(c.IDs[span.Lo:span.Hi])
-		if err != nil {
-			t.Fatal(err)
-		}
+	for _, conv := range decoded(t, c, tmpl, spans) {
 		for _, turn := range conv {
 			for w := range recipe.Words(turn.Text) {
 				seen[w] = true
@@ -558,32 +582,37 @@ func loops(text string) bool {
 	return true
 }
 
-// stopRate returns the share of the replies rs that stopped, as the mean over
-// their prompts of each prompt's share, and its standard error by prompts,
-// sd/√n over the n prompts (derivation 11). One prompt gives an SE of NaN.
-// Panics unless every prompt of rs has as many replies, at least one.
-func stopRate(rs []fileReply) (rate, se float64) {
+// stopShares returns the share of each prompt's replies among rs that stopped,
+// by the prompts' indices, the smallest first. Panics unless every prompt of rs
+// has as many replies, at least one.
+func stopShares(rs []fileReply) []float64 {
 	stops, of := map[int]int{}, map[int]int{}
-	var order []int
 	for _, r := range rs {
-		if of[r.Prompt] == 0 {
-			order = append(order, r.Prompt)
-		}
 		of[r.Prompt]++
 		if r.Stopped {
 			stops[r.Prompt]++
 		}
 	}
-	if len(order) == 0 {
-		panic("gpt2: stopRate of no replies")
+	if len(of) == 0 {
+		panic("gpt2: stopShares of no replies")
 	}
-	shares := make([]float64, len(order))
-	for i, p := range order {
-		if of[p] != of[order[0]] {
-			panic(fmt.Sprintf("gpt2: stopRate: prompt %d has %d replies, prompt %d %d", p, of[p], order[0], of[order[0]]))
+	prompts := slices.Sorted(maps.Keys(of))
+	shares := make([]float64, len(prompts))
+	for i, p := range prompts {
+		if of[p] != of[prompts[0]] {
+			panic(fmt.Sprintf("gpt2: stopShares: prompt %d has %d replies, prompt %d %d", p, of[p], prompts[0], of[prompts[0]]))
 		}
 		shares[i] = float64(stops[p]) / float64(of[p])
 	}
+	return shares
+}
+
+// stopRate returns the share of the replies rs that stopped, as the mean over
+// their prompts of each prompt's share (stopShares), and its standard error by
+// prompts, sd/√n over the n prompts (derivation 11). One prompt gives an SE of
+// NaN. Panics as stopShares does.
+func stopRate(rs []fileReply) (rate, se float64) {
+	shares := stopShares(rs)
 	if len(shares) == 1 {
 		return shares[0], math.NaN()
 	}
@@ -614,6 +643,18 @@ func ratioError(x, b []float64) (r, se float64) {
 	}
 	k := float64(len(x))
 	return r, math.Sqrt(k/(k-1)*dev) / sb
+}
+
+// pairedError returns (Σa − Σb)/Σbytes, the difference in bits a byte between
+// two scores a and b of the same replies, conversation by conversation, with
+// its standard error paired by conversation: ratioError of the differences.
+// Panics unless the three have the same length ≥ 1.
+func pairedError(a, b, bytes []float64) (diff, se float64) {
+	d := make([]float64, len(a))
+	for k := range d {
+		d[k] = a[k] - b[k]
+	}
+	return ratioError(d, bytes)
 }
 
 // convText returns, for each conversation of scored (chat.Score's), the nats
@@ -1059,18 +1100,17 @@ func TestFinalGrades(t *testing.T) {
 }
 
 // cutConvs returns the conversations of the part idx of c (chat.Parts's
-// indices), each cut to its whole exchanges that fit n ids in both tmpl and
-// plain (chat.Cut), so that both formats score the same replies' bytes; how
+// indices, decoded), each cut to its whole exchanges that fit n ids in both tmpl
+// and plain (chat.Cut), so that both formats score the same replies' bytes; how
 // many of them plain cut further than tmpl alone; and how many neither
-// keeps. It fails t for a conversation that does not decode.
+// keeps.
 func cutConvs(t *testing.T, c *recipe.Corpus, tmpl *chat.Template, plain *chat.Plain, idx []int, n int) (convs []chat.Conversation, shorter, dropped int) {
 	t.Helper()
-	for _, k := range idx {
-		span := dataset.SegmentSpan(c.Starts, len(c.IDs), k)
-		whole, err := tmpl.Decode(c.IDs[span.Lo:span.Hi])
-		if err != nil {
-			t.Fatal(err)
-		}
+	spans := make([]dataset.Range, len(idx))
+	for i, k := range idx {
+		spans[i] = dataset.SegmentSpan(c.Starts, len(c.IDs), k)
+	}
+	for _, whole := range decoded(t, c, tmpl, spans) {
 		cut, ours := chat.Cut(whole, n, tmpl, plain), chat.Cut(whole, n, tmpl)
 		if len(cut) < len(ours) {
 			shorter++
@@ -1138,11 +1178,7 @@ func TestFinalReplies(t *testing.T) {
 				t.Errorf("val, GPT-2 in the plain template: %.6f bits a byte, want step 8's 0.7599 within half its last place", bpb[i][j])
 			}
 		}
-		d := make([]float64, len(convs))
-		for k := range d {
-			d[k] = bits[0][k] - bits[1][k]
-		}
-		diff, diffSE := ratioError(d, bytes)
+		diff, diffSE := pairedError(bits[0], bits[1], bytes)
 		t.Logf("%s: the final model − GPT-2 %+.4f bits a byte, SE %.4f paired by conversation (%+.1f SE), %+.1f%%",
 			part.name, diff, diffSE, diff/diffSE, 100*diff/bpb[i][1])
 	}

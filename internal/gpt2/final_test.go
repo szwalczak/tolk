@@ -458,8 +458,8 @@ func TestStopRate(t *testing.T) {
 	if rate, se := stopRate([]fileReply{r(4, true), r(4, false)}); rate != 0.5 || !math.IsNaN(se) {
 		t.Errorf("one prompt: %v, %v; want 0.5, NaN", rate, se)
 	}
-	testutil.MustPanicWith(t, "stopRate of unequal prompts", "gpt2: stopRate", func() { stopRate([]fileReply{r(0, true), r(0, true), r(1, true)}) })
-	testutil.MustPanicWith(t, "stopRate of no replies", "gpt2: stopRate", func() { stopRate(nil) })
+	testutil.MustPanicWith(t, "stopRate of unequal prompts", "gpt2: stopShares", func() { stopRate([]fileReply{r(0, true), r(0, true), r(1, true)}) })
+	testutil.MustPanicWith(t, "stopRate of no replies", "gpt2: stopShares", func() { stopRate(nil) })
 }
 
 // TestLengths: the median and the 90th percentile of lengths in any order,

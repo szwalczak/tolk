@@ -34,8 +34,9 @@ type Limits struct {
 // ids, those of every program that holds one (D4 of tasks/13-conversation.md):
 // R = 3t/8 and R₁ = t/4, rounded down, 384 and 256 ids at GPT-2's t = 1,024,
 // where a question has at most 636; and K = 5, the longest history that D9's
-// measurement weighs, until it has chosen. NewTalk takes them from t = 7 on,
-// where a question of one id fits.
+// measurement weighed: on phase 12's model four unrelated exchanges cost a
+// reply 7% of what the exchange before its question is worth (step 4 there).
+// NewTalk takes them from t = 7 on, where a question of one id fits.
 func LimitsOf(t int) Limits {
 	return Limits{T: t, Room: 3 * t / 8, Last: t / 4, Most: 5}
 }

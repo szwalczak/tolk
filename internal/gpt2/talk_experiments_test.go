@@ -2,7 +2,6 @@ package gpt2
 
 import (
 	"slices"
-	"sync"
 	"testing"
 	"time"
 
@@ -35,13 +34,17 @@ type exchange struct {
 	asked, said   chat.Said
 }
 
+// pickedSampler is the setting of every conversation: τ = 1 and top-p 0.95, the
+// pick of phase 12's sweep (TestFinalSampler).
+var pickedSampler = nn.Sampler{Temp: 1, TopP: 0.95}
+
 // converse returns the exchanges of a conversation with m in tmpl, one to each
-// of questions, within the limits of m's window. Its replies are drawn through
-// one cache, by a Sampler of its own at the setting s, reply j = 0, 1, … with
-// seed + j, as cmd/sample -talk draws them. It returns the error of a question
-// that the conversation refuses.
-func converse(m *gpt.Model, tmpl *chat.Template, questions []string, s nn.Sampler, seed uint64) ([]exchange, error) {
-	talk, cache, sampler := chat.NewTalk(tmpl, chat.LimitsOf(m.Config.T)), m.NewCache(), setting(s)
+// of questions, within the limits l. Its replies are drawn through one cache, by
+// a Sampler of its own at the setting s, reply j = 0, 1, … with seed + j, as
+// cmd/sample -talk draws them. It returns the error of a question that the
+// conversation refuses.
+func converse(m *gpt.Model, tmpl *chat.Template, l chat.Limits, questions []string, s nn.Sampler, seed uint64) ([]exchange, error) {
+	talk, cache, sampler := chat.NewTalk(tmpl, l), m.NewCache(), setting(s)
 	var xs []exchange
 	for _, q := range questions {
 		if err := talk.Ask(q); err != nil {
@@ -78,7 +81,7 @@ func redrawn(m *gpt.Model, x exchange, s nn.Sampler) []uint16 {
 // the replies of a conversation of six questions, drawn through a cache kept
 // from the first to the last, are at three seeds, id for id, those recomputed
 // from the whole conversation (redrawn), and each ends at the token that ended
-// it. At phase 12's sampler, τ = 1 and top-p 0.95.
+// it. By pickedSampler.
 //
 // The cache did keep the turns (derivation 1 there): a prompt that leaves out no
 // more than the last one runs q + 4 rows for a question of q ids, whatever was
@@ -92,19 +95,14 @@ func redrawn(m *gpt.Model, x exchange, s nn.Sampler) []uint16 {
 func TestFinalTalk(t *testing.T) {
 	testutil.LongExperiment(t)
 	f := loadFinal(t)
-	s := nn.Sampler{Temp: 1, TopP: 0.95}
 	start := time.Now()
 	talks := make([][]exchange, 3)
-	var wg sync.WaitGroup
-	for k, m := range copies(f.m, len(talks)) {
-		wg.Go(func() {
-			var err error
-			if talks[k], err = converse(m, f.tmpl, sixQuestions, s, uint64(k+1)); err != nil {
-				t.Errorf("conversation %d: %v", k+1, err)
-			}
-		})
-	}
-	wg.Wait()
+	onCopies(copies(f.m, len(talks)), len(talks), func(m *gpt.Model, k int) {
+		var err error
+		if talks[k], err = converse(m, f.tmpl, chat.LimitsOf(m.Config.T), sixQuestions, pickedSampler, uint64(k+1)); err != nil {
+			t.Errorf("conversation %d: %v", k+1, err)
+		}
+	})
 	drew := time.Since(start)
 
 	start = time.Now()
@@ -128,7 +126,7 @@ func TestFinalTalk(t *testing.T) {
 				t.Errorf("conversation %d, reply %d: the cache held %d of the prompt's %d ids, want %d", k+1, j+1, x.held, len(x.prompt), held)
 			}
 			n := len(x.said.IDs)
-			ids := redrawn(f.m, x, s)
+			ids := redrawn(f.m, x, pickedSampler)
 			if !slices.Equal(ids[:n], x.said.IDs) {
 				t.Errorf("conversation %d, reply %d: through the cache\n%v\nrecomputed\n%v", k+1, j+1, x.said.IDs, ids[:n])
 			}
