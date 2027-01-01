@@ -66,6 +66,29 @@
 // (gpt.Model.Merge), the same function without the adapters' products
 // (derivation 7 there).
 //
+// -talk holds a conversation with a chat model, in place of one question
+// (tasks/13-conversation.md). It reads the questions from the standard input, one
+// a line, in which \n stands for a newline, prints the reply to each after "▸" as
+// it is drawn, and ends at the end of the input. The model reads what was said
+// before as chat.Talk keeps it: the last exchanges, whole, as many as leave the
+// reply its room in the window (D4 there, chat.LimitsOf). A reply ends at any of
+// the template's four tokens (D5 there), or at the end of the window. Reply
+// j = 0, 1, … draws with the seed -seed + j (D6 there), so the first is -chat's
+// with the same flags, as far as it goes: -chat ends at <|end|> alone, and writes
+// on past another of the four, which is rare. One cache serves the conversation
+// (gpt.Cache), and runs only what it does not hold of a prompt. Below each reply,
+// a line in brackets gives its seed, the ids of its prompt, how many of them the
+// cache held, the turns that the prompt leaves out, the ids drawn, how the reply
+// ended, and its times, as the last line of a sample gives them.
+//
+// A question that is blank, or too long for the window, is refused, and the next
+// one read. macOS's terminals hand no program a line of more than 1,023 bytes, so
+// a longer question comes through a pipe. Ctrl-C ends the program, and a reply
+// with it. -talk takes the checkpoint and the sampler of -chat, and merges a LoRA
+// as it does. It takes no -chat, -prompt or -prompts, and no -n, -stop=false or
+// -cache=false, since a reply of a conversation runs to its end or the window's,
+// through the cache.
+//
 // -prompts continues the corpus's evaluation prompts instead: the 44 of the
 // TinyStories paper on tinystories, and the openings of 20 val stories on
 // polishstories (recipe.Prompts). Each is continued -seeds k times, with the
@@ -81,9 +104,9 @@
 // Resume refuses, GPT-2's files that gpt2.Load refuses, a corpus of GPT-2's
 // tokens that recipe.LoadTokens refuses or that another tokenizer cut, a model
 // that diverged, a prompt that the vocabulary cannot encode, a corpus without
-// evaluation prompts, a chat model without -chat or -chat without one, and a
-// question that fills the window are errors before anything is printed. For
-// example:
+// evaluation prompts, a chat model without -chat or -talk, either of them
+// without one, and a question of -chat that fills the window are errors before
+// anything is printed. For example:
 //
 //	go run ./cmd/sample -ckpt checkpoints/mw85.ckpt -prompt 'Once upon a time' -temp 0.8 -topp 0.95
 //	go run ./cmd/sample -ckpt checkpoints/mw85.ckpt -prompts -temp 0.7 -seeds 10   # the 44, as the sweep draws them
@@ -91,18 +114,22 @@
 //	go run ./cmd/sample -gpt2 -prompt 'I enjoy walking with my cute dog' -temp 0 -n 40   # the post's greedy text
 //	go run ./cmd/sample -gpt2 -corpus tinystories -prompts -topk 10   # GPT-2 on the 44, at M's setting
 //	go run ./cmd/sample -ckpt checkpoints/phase12/final.ckpt -chat 'What is a prime?' -topp 0.95   # phase 12's chat model, at its sampler
+//	go run ./cmd/sample -ckpt checkpoints/phase12/final.ckpt -talk -topp 0.95   # a conversation with it; Ctrl-D ends it
 package main
 
 import (
+	"bufio"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"iter"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"tolk/internal/chat"
 	"tolk/internal/cli"
 	"tolk/internal/dataset"
 	"tolk/internal/fetch"
@@ -114,16 +141,19 @@ import (
 	"tolk/internal/tokenizer"
 )
 
-// config holds the flag values, and the clock of the last line.
+// config holds the flag values, the input of -talk, and the clock of the last
+// line.
 type config struct {
 	ckpt, data string
 	gpt2       bool             // sample GPT-2, read from data, in place of a checkpoint
 	corpus     string           // with gpt2, the corpus in GPT-2's tokens whose conventions it takes; "": none
 	prompt     string           // the text the sample continues, with \n for a newline
 	chat       string           // with a chat model, the user's turn that it replies to, in place of prompt, with \n for a newline
+	talk       bool             // with a chat model, hold a conversation, whose questions are the lines of in
+	in         io.Reader        // the questions of talk
 	n          int              // the most ids that a sample draws
 	nSet       bool             // whether -n was given: without it, a chat model's reply runs to the end of its window
-	seed       uint64           // the seed of the one sample
+	seed       uint64           // the seed of the one sample, or of talk's first reply
 	sampler    nn.Sampler       // -temp, -topk and -topp
 	stop       bool             // on a corpus of stories and for GPT-2, end a sample at its first <|endoftext|>
 	cache      bool             // draw by Generate; false: by Sample
@@ -140,7 +170,7 @@ func main() {
 	if err != nil {
 		os.Exit(2) // parse has printed the error and the usage
 	}
-	cfg.clock = time.Now
+	cfg.in, cfg.clock = os.Stdin, time.Now
 	if err := run(os.Stdout, cfg); err != nil {
 		fmt.Fprintln(os.Stderr, "sample:", err)
 		os.Exit(2)
@@ -161,11 +191,12 @@ func parse(args []string) (config, error) {
 	fs.StringVar(&cfg.corpus, "corpus", "", "with -gpt2, the corpus in GPT-2's tokens, as cmd/tokenize -gpt2 writes it, whose conventions and evaluation prompts the sample takes")
 	fs.StringVar(&cfg.prompt, "prompt", "", `the text that the sample continues; \n stands for a newline`)
 	fs.IntVar(&cfg.n, "n", recipe.ContinueIDs, "the most ids that a sample draws; with -chat, by default the room that the window leaves")
-	fs.Uint64Var(&cfg.seed, "seed", 1, "random seed of the sample")
+	fs.Uint64Var(&cfg.seed, "seed", 1, "random seed of the sample; with -talk, of its first reply, and each later reply takes the next")
 	fs.Float64Var(&s.Temp, "temp", 1, "temperature τ ≥ 0, which divides the logits; 0 draws the most probable id")
 	fs.IntVar(&s.TopK, "topk", 0, "keep the k most probable ids; 0 keeps them all")
 	fs.Float64Var(&s.TopP, "topp", 1, "keep the fewest most probable ids whose mass reaches p of theirs, in (0, 1]; 1 keeps them all")
 	fs.StringVar(&cfg.chat, "chat", "", `with the checkpoint of a chat model, the user's turn that it replies to, in place of -prompt; \n stands for a newline`)
+	fs.BoolVar(&cfg.talk, "talk", false, `with the checkpoint of a chat model, hold a conversation: reply to each line of the standard input, to its end; \n stands for a newline`)
 	fs.BoolVar(&cfg.stop, "stop", true, "on a corpus of stories and for GPT-2, end the sample at the first <|endoftext|> that the model writes; with -chat, the reply at its first <|end|>")
 	fs.BoolVar(&cfg.cache, "cache", true, "draw through the cache; false: by Sample, which computes the window again for every id")
 	fs.BoolVar(&cfg.prompts, "prompts", false, "continue the corpus's evaluation prompts instead: the 44 of the TinyStories paper on tinystories, the openings of 20 val stories on polishstories")
@@ -180,8 +211,10 @@ func parse(args []string) (config, error) {
 // Check, which names the field by its flag, n ≥ 0 and seeds ≥ 1; with -prompts
 // a corpus, a checkpoint's or GPT-2's -corpus, which has the prompts, no
 // -prompt, no other -seed than 1 and no -stop=false, which it would not read;
-// without it no other -seeds than 1; and -chat with a checkpoint, which may be
-// a chat model's, not GPT-2, and with neither -prompt nor -prompts.
+// without it no other -seeds than 1; -chat and -talk with a checkpoint, which
+// may be a chat model's, not GPT-2, and with neither -prompt nor -prompts; and
+// -talk without -chat, whose question it would not read, and without -n, -stop
+// and -cache, which its replies do not follow.
 func (cfg config) check() error {
 	switch {
 	case cfg.ckpt == "" && !cfg.gpt2:
@@ -192,8 +225,12 @@ func (cfg config) check() error {
 		return errors.New("-corpus without -gpt2: a checkpoint's corpus is its recipe's")
 	case cfg.gpt2 && cfg.prompts && cfg.corpus == "":
 		return errors.New("-prompts with -gpt2 and no -corpus: want the corpus in GPT-2's tokens whose evaluation prompts it continues")
-	case cfg.chat != "" && cfg.gpt2:
-		return errors.New("-chat with -gpt2: GPT-2 has no chat template; want the checkpoint of a chat model, a fine-tune on oasst")
+	case (cfg.chat != "" || cfg.talk) && cfg.gpt2:
+		return errors.New("-chat or -talk with -gpt2: GPT-2 has no chat template; want the checkpoint of a chat model, a fine-tune on oasst")
+	case cfg.talk && (cfg.chat != "" || cfg.prompt != "" || cfg.prompts):
+		return errors.New("-talk with -chat, -prompt or -prompts: it reads its questions from the standard input")
+	case cfg.talk && (cfg.nSet || !cfg.stop || !cfg.cache):
+		return errors.New("-talk with -n, -stop=false or -cache=false: each of its replies runs to its end or the window's, through the cache")
 	case cfg.chat != "" && cfg.prompt != "":
 		return errors.New("-prompt with -chat, which is a chat model's prompt")
 	case cfg.chat != "" && cfg.prompts:
@@ -217,10 +254,11 @@ func (cfg config) check() error {
 
 // run loads the model of cfg, from its checkpoint or GPT-2's files, and writes
 // to w its sample, or with -prompts the continuations of its corpus's
-// evaluation prompts. The first line names the model, and the second the
-// setting; then the text, and the last line. It returns an error for flags that
-// check refuses, before anything loads; for what fromCheckpoint or fromGPT2
-// refuses, before anything is printed; and the first failed write.
+// evaluation prompts, or with -talk a conversation. The first line names the
+// model, and the second the setting; then the text, and the last line. It
+// returns an error for flags that check refuses, before anything loads; for
+// what fromCheckpoint or fromGPT2 refuses, before anything is printed; for an
+// input of -talk that does not read; and the first failed write.
 func run(w io.Writer, cfg config) error {
 	if err := cfg.check(); err != nil {
 		return err
@@ -229,7 +267,7 @@ func run(w io.Writer, cfg config) error {
 	if cfg.chat != "" { // check refuses both
 		text = cfg.chat
 	}
-	prompt := strings.ReplaceAll(text, `\n`, "\n")
+	prompt := unescaped(text)
 	load := fromCheckpoint
 	if cfg.gpt2 {
 		load = fromGPT2
@@ -241,23 +279,31 @@ func run(w io.Writer, cfg config) error {
 	out := cli.NewPrinter(w)
 	out.Printf("%s\n", src.about)
 	d := drawer{cfg: cfg, source: src}
-	if cfg.prompts {
+	switch {
+	case cfg.prompts:
 		err = d.continuations(out)
-	} else {
+	case cfg.talk:
+		err = d.conversation(out)
+	default:
 		d.sample(out)
 	}
 	return errors.Join(err, out.Err())
 }
+
+// unescaped returns the text that a user wrote on one line, in which \n stands
+// for a newline.
+func unescaped(line string) string { return strings.ReplaceAll(line, `\n`, "\n") }
 
 // source is what run draws from, as a checkpoint or GPT-2 gives it (D10 of
 // tasks/10-gpt2.md): the line that names the model, the model, its tokenizer,
 // what its ids are, the id that ends a sample and its name, the ids that the
 // one sample continues, the prompt as it is printed and the most ids drawn
 // after it; or with -prompts the corpus whose evaluation prompts are
-// continued, the prompts, and the length to which each is padded. A source on
-// a corpus takes its conventions from it (onCorpus), and a chat model its own
-// (onChat). The source that run gives a loader prints the prompt as it is, and
-// draws at most -n ids, which <|endoftext|> ends.
+// continued, the prompts, and the length to which each is padded; or with -talk
+// the conversation, whose ids and ends are its own. A source on a corpus takes
+// its conventions from it (onCorpus), and a chat model its own (onChat). The
+// source that run gives a loader prints the prompt as it is, and draws at most
+// -n ids, which <|endoftext|> ends.
 type source struct {
 	about   string               // the first line of the output, without its newline
 	m       recipe.Model         // the model
@@ -271,6 +317,7 @@ type source struct {
 	c       *recipe.Corpus       // with -prompts, the corpus whose evaluation prompts are continued
 	prompts []string             // with -prompts, those prompts
 	pad     int                  // with -prompts, the length to which a prompt is padded (recipe.Recipe.Pad)
+	talk    *chat.Talk           // with -talk, the conversation, of no turns yet
 }
 
 // fromCheckpoint returns src as the source of the checkpoint cfg.ckpt: its
@@ -278,13 +325,13 @@ type source struct {
 // corpus's conventions (D13 of tasks/09-inference.md). The prompt is padded as
 // cmd/train pads it, and on a corpus of stories it follows <|endoftext|>, which
 // with -stop ends a sample; with -prompts, the corpus's evaluation prompts in
-// its place. A chat model's prompt is -chat's question in its template, as
-// onChat has it. A fine-tune by LoRA is merged first (gpt.Model.Merge), so
-// that it samples as a GPT without adapters. It returns an error for a
-// checkpoint that Resume refuses, a model that diverged, a prompt that the
-// vocabulary cannot encode, with -prompts a corpus whose evaluation prompts
-// recipe.Prompts cannot give, -chat on a model that is not a chat model, and
-// onChat's.
+// its place. A chat model's prompt is -chat's question in its template, or
+// -talk's conversation, as onChat has it. A fine-tune by LoRA is merged first
+// (gpt.Model.Merge), so that it samples as a GPT without adapters. It returns an
+// error for a checkpoint that Resume refuses, a model that diverged, a prompt
+// that the vocabulary cannot encode, with -prompts a corpus whose evaluation
+// prompts recipe.Prompts cannot give, -chat or -talk on a model that is not a
+// chat model, and onChat's.
 func fromCheckpoint(cfg config, prompt string, src source) (source, error) {
 	x, c, err := recipe.Resume(cfg.ckpt, cfg.data)
 	if err != nil {
@@ -307,8 +354,8 @@ func fromCheckpoint(cfg config, prompt string, src source) (source, error) {
 	switch {
 	case c.Chat != nil:
 		err = src.onChat(cfg, prompt, c, r.Context)
-	case cfg.chat != "":
-		err = fmt.Errorf("-chat on %s, which is no chat model: want the checkpoint of a fine-tune on the chat corpus oasst (cmd/train -base gpt2)", c.Name)
+	case cfg.chat != "" || cfg.talk:
+		err = fmt.Errorf("-chat or -talk on %s, which is no chat model: want the checkpoint of a fine-tune on the chat corpus oasst (cmd/train -base gpt2)", c.Name)
 	default:
 		err = src.onCorpus(cfg, prompt, c, r.Pad())
 	}
@@ -324,11 +371,17 @@ func fromCheckpoint(cfg config, prompt string, src source) (source, error) {
 // opens (recipe.Corpus.Prompt), printed as the model reads it, the template's
 // tokens by their names; the first <|end|> ends a sample with -stop; and the
 // reply has at most the room that the window leaves after the prompt, or -n ids
-// if those are fewer and -n was given. It returns an error without -chat, and
-// for a question that leaves the window no room.
+// if those are fewer and -n was given. With -talk it gives src a conversation in
+// c's template, within the limits of the window (chat.LimitsOf), instead. It
+// returns an error without -chat and -talk, and for a question of -chat that
+// leaves the window no room.
 func (src *source) onChat(cfg config, text string, c *recipe.Corpus, t int) error {
-	if cfg.chat == "" {
-		return fmt.Errorf("%s is a chat model: want -chat, the user's turn that it replies to (D13 of tasks/12-finetune.md)", cfg.ckpt)
+	switch {
+	case cfg.talk:
+		src.talk = chat.NewTalk(c.Chat.Template, chat.LimitsOf(t))
+		return nil
+	case cfg.chat == "":
+		return fmt.Errorf("%s is a chat model: want -chat, the user's turn that it replies to, or -talk (D13 of tasks/12-finetune.md)", cfg.ckpt)
 	}
 	src.start, _ = c.Prompt(text, 1) // a chat corpus's Prompt takes any text
 	room := t - len(src.start)
@@ -424,10 +477,32 @@ type drawer struct {
 
 // tally is what the last line says of the ids drawn.
 type tally struct {
-	drawn   int           // the ids drawn, an <|endoftext|> that ended a sample included
+	drawn   int           // the ids drawn, one that ended a sample or a reply included
 	ended   bool          // whether an <|endoftext|> ended the one sample
 	prefill time.Duration // Generate's time to the first id: the prefill of the prompt and one draw
 	spent   time.Duration // the time of all the draws, the prefill included
+}
+
+// timed yields what seq yields, one value an id drawn, and counts it in t with
+// its time, which runs from the end of the last one's use to its arrival, so
+// that writing is not counted; the first one's is the prefill. now reads the
+// clock.
+func timed[T any](now func() time.Time, t *tally, seq iter.Seq[T]) iter.Seq[T] {
+	return func(yield func(T) bool) {
+		last := now()
+		for v := range seq {
+			took := now().Sub(last)
+			if t.drawn == 0 {
+				t.prefill = took
+			}
+			t.spent += took
+			t.drawn++
+			if !yield(v) {
+				return
+			}
+			last = now()
+		}
+	}
 }
 
 // now returns the time by cfg.clock, or the zero time without one.
@@ -459,6 +534,21 @@ func (d *drawer) drawn(t tally) string {
 	return fmt.Sprintf("%d %ss drawn by %s", t.drawn, d.unit, d.by())
 }
 
+// times returns what the last line says of t's times: ": the prefill 41.213 ms,
+// then 19.700 ms a token, 51 tokens a second"; by Sample, which has no prefill,
+// the time an id of all it drew; and "" without a clock, or without an id drawn.
+func (d *drawer) times(t tally) string {
+	switch {
+	case d.cfg.clock == nil || t.drawn == 0:
+		return ""
+	case !d.cfg.cache:
+		return ": " + rate(t.spent, t.drawn, d.unit)
+	case t.drawn == 1:
+		return ": the prefill " + ms(t.prefill)
+	}
+	return ": the prefill " + ms(t.prefill) + ", then " + rate(t.spent-t.prefill, t.drawn-1, d.unit)
+}
+
 // sample streams to out the sample after the ids of the source's start: the
 // setting, the prompt as the source shows it, "▸" and the text, each character
 // once its bytes are complete (tokenizer.Partial), and then the last line.
@@ -481,36 +571,18 @@ func (d *drawer) sample(out *cli.Printer) {
 	if t.ended {
 		line += ", ended by " + d.end
 	}
-	switch {
-	case cfg.clock == nil || t.drawn == 0:
-	case !cfg.cache:
-		line += ": " + rate(t.spent, t.drawn, d.unit)
-	case t.drawn == 1:
-		line += ": the prefill " + ms(t.prefill)
-	default:
-		line += ": the prefill " + ms(t.prefill) + ", then " + rate(t.spent-t.prefill, t.drawn-1, d.unit)
-	}
-	out.Printf("\n%s\n", line)
+	out.Printf("\n%s%s\n", line, d.times(t))
 }
 
 // generate gives write the ids that Generate draws, at most the source's n, up
 // to the first that ends a sample if stops, which write does not get, and
-// returns their tally. An id's time runs from the end of the last one's
-// writing to its arrival, so that writing is not counted; the first id's is
-// the prefill.
+// returns their tally, with their times (timed).
 func (d *drawer) generate(write func(id uint16), start []uint16, stops bool) tally {
 	var t tally
 	if d.n == 0 {
 		return t
 	}
-	last := d.now()
-	for id := range d.m.Generate(tensor.NewRNG(d.cfg.seed), start, &d.cfg.sampler) {
-		took := d.now().Sub(last)
-		if t.drawn == 0 {
-			t.prefill = took
-		}
-		t.spent += took
-		t.drawn++
+	for id := range timed(d.now, &t, d.m.Generate(tensor.NewRNG(d.cfg.seed), start, &d.cfg.sampler)) {
 		if stops && d.ends(id) {
 			t.ended = true
 			break
@@ -519,7 +591,6 @@ func (d *drawer) generate(write func(id uint16), start []uint16, stops bool) tal
 		if t.drawn == d.n {
 			break
 		}
-		last = d.now()
 	}
 	return t
 }
@@ -539,6 +610,63 @@ func (d *drawer) sampled(write func(id uint16), start []uint16, stops bool) tall
 		write(id)
 	}
 	return t
+}
+
+// endings is how the line below a reply of a conversation says what ended it
+// (D5 of tasks/13-conversation.md).
+var endings = map[chat.Stop]string{
+	chat.EndOfTurn: "ended by " + tokenizer.End,
+	chat.EndOfText: "ended by " + tokenizer.EndOfText,
+	chat.RoleToken: "ended by the token of a role",
+	chat.Open:      "cut at the end of the window",
+}
+
+// conversation writes to out the setting, then holds the source's conversation:
+// after each "> " it reads a line of cfg.in, the user's turn, and streams the
+// reply (reply), or says why the turn is refused (chat.Talk.Ask). Reply j = 0,
+// 1, … draws with the seed cfg.seed + j, whatever was refused before it (D6 of
+// tasks/13-conversation.md). One cache of the model serves every reply. It ends
+// at the end of cfg.in, and reads no question after a write that failed. It
+// returns the error of a read that failed, a line past bufio.Scanner's 64 KiB
+// among them.
+func (d *drawer) conversation(out *cli.Printer) error {
+	cache, seed := d.m.(*gpt.Model).NewCache(), d.cfg.seed // a chat model is a GPT
+	out.Printf("%v, seeds from %d, a question a line to the end of the input:\n", &d.cfg.sampler, seed)
+	lines := bufio.NewScanner(d.cfg.in)
+	for {
+		out.Printf("\n> ")
+		if out.Err() != nil || !lines.Scan() {
+			break
+		}
+		if err := d.talk.Ask(unescaped(lines.Text())); err != nil {
+			out.Printf("%v\n", err)
+			continue
+		}
+		d.reply(out, cache, seed)
+		seed++
+	}
+	out.Printf("\n")
+	if err := lines.Err(); err != nil {
+		return fmt.Errorf("-talk: a question of the standard input: %w", err)
+	}
+	return nil
+}
+
+// reply streams to out the reply to the question that waits, after "▸", drawn
+// through cache with seed, and then the line below it: the seed, the ids of its
+// prompt, how many of them cache held, so that they did not run again, the
+// turns left out, the ids drawn, how the reply ended, and its times.
+func (d *drawer) reply(out *cli.Printer, cache *gpt.Cache, seed uint64) {
+	prompt, dropped := d.talk.Prompt()
+	held := cache.Held(prompt)
+	out.Printf("▸")
+	var t tally
+	for text := range timed(d.now, &t, d.talk.Reply(cache, tensor.NewRNG(seed), &d.cfg.sampler)) {
+		out.Printf("%s", text)
+	}
+	turns := d.talk.Turns()
+	out.Printf("\n[seed %d, a prompt of %d %ss, %d held, %d turns left out; %d drawn, %s%s]\n",
+		seed, len(prompt), d.unit, held, dropped, t.drawn, endings[turns[len(turns)-1].End], d.times(t))
 }
 
 // continuations writes to out the setting, then -seeds continuations of each

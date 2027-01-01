@@ -152,9 +152,9 @@ func parts(t *testing.T, out string) (text, last string) {
 // empty prompt, plain, stopped at <|endoftext|>, through the cache. -h gives
 // flag.ErrHelp, and an unknown flag an error.
 func TestParse(t *testing.T) {
-	cfg, err := parse([]string{"-ckpt", "a.ckpt", "-data", "d", "-gpt2", "-corpus", "tinystories", "-prompt", `Tom\n`, "-chat", `Hi\n`, "-n", "7", "-seed", "9",
+	cfg, err := parse([]string{"-ckpt", "a.ckpt", "-data", "d", "-gpt2", "-corpus", "tinystories", "-prompt", `Tom\n`, "-chat", `Hi\n`, "-talk", "-n", "7", "-seed", "9",
 		"-temp", "0.5", "-topk", "3", "-topp", "0.9", "-stop=false", "-cache=false", "-prompts", "-seeds", "4"})
-	want := config{ckpt: "a.ckpt", data: "d", gpt2: true, corpus: "tinystories", prompt: `Tom\n`, chat: `Hi\n`, n: 7, nSet: true, seed: 9,
+	want := config{ckpt: "a.ckpt", data: "d", gpt2: true, corpus: "tinystories", prompt: `Tom\n`, chat: `Hi\n`, talk: true, n: 7, nSet: true, seed: 9,
 		sampler: nn.Sampler{Temp: 0.5, TopK: 3, TopP: 0.9}, prompts: true, seeds: 4}
 	if err != nil || fmt.Sprintf("%+v", cfg) != fmt.Sprintf("%+v", want) {
 		t.Errorf("parse = %+v, %v\nwant %+v", cfg, err, want)
@@ -442,6 +442,7 @@ func TestRunClock(t *testing.T) {
 	}{
 		// 2 ms, then 4 + 6 + 8 + 10 ms for 4 tokens
 		{[]string{"-n", "5", "-stop=false"}, "\n5 tokens drawn by Generate: the prefill 2.000 ms, then 7.000 ms a token, 143 tokens a second\n"},
+		{[]string{"-n", "2", "-stop=false"}, "\n2 tokens drawn by Generate: the prefill 2.000 ms, then 4.000 ms a token, 250 tokens a second\n"},
 		{[]string{"-n", "1"}, "\n1 tokens drawn by Generate: the prefill 2.000 ms\n"},
 		{[]string{"-n", "8", "-cache=false"}, "\n8 tokens drawn by Sample: 0.250 ms a token, 4000 tokens a second\n"},
 		{[]string{"-n", "0"}, "\n0 tokens drawn by Generate\n"},
@@ -486,9 +487,16 @@ func TestRunErrors(t *testing.T) {
 		{[]string{"-prompts", "-prompt", "Tom"}, "-prompt with -prompts"},
 		{[]string{"-prompts", "-seed", "2"}, "seed = 2 with -prompts"},
 		{[]string{"-prompts", "-stop=false"}, "-stop=false with -prompts"},
-		{[]string{"-ckpt", "", "-gpt2", "-chat", "Hi"}, "-chat with -gpt2: GPT-2 has no chat template"},
+		{[]string{"-ckpt", "", "-gpt2", "-chat", "Hi"}, "-chat or -talk with -gpt2: GPT-2 has no chat template"},
 		{[]string{"-chat", "Hi", "-prompt", "Tom"}, "-prompt with -chat"},
 		{[]string{"-chat", "Hi", "-prompts"}, "-prompts with -chat"},
+		{[]string{"-ckpt", "", "-gpt2", "-talk"}, "-chat or -talk with -gpt2: GPT-2 has no chat template"},
+		{[]string{"-talk", "-chat", "Hi"}, "-talk with -chat, -prompt or -prompts"},
+		{[]string{"-talk", "-prompt", "Tom"}, "-talk with -chat, -prompt or -prompts"},
+		{[]string{"-talk", "-prompts"}, "-talk with -chat, -prompt or -prompts"},
+		{[]string{"-talk", "-n", "400"}, "-talk with -n, -stop=false or -cache=false"},
+		{[]string{"-talk", "-stop=false"}, "-talk with -n, -stop=false or -cache=false"},
+		{[]string{"-talk", "-cache=false"}, "-talk with -n, -stop=false or -cache=false"},
 	} {
 		var b strings.Builder
 		err := run(&b, parsed(t, missing, missing, tt.args...))

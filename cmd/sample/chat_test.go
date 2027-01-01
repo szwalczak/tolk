@@ -177,9 +177,9 @@ func TestRunChatLoRA(t *testing.T) {
 	}
 }
 
-// TestRunChatErrors: a chat model without -chat, -prompt in its place, -chat on
-// a model that is not a chat model, and a question that fills the window, to
-// its last id or past it, are errors before anything is printed.
+// TestRunChatErrors: a chat model without -chat, -prompt in its place, -chat
+// and -talk on a model that is not a chat model, and a question that fills the
+// window, to its last id or past it, are errors before anything is printed.
 func TestRunChatErrors(t *testing.T) {
 	dir, ckpt := chatCheckpoint(t)
 	_, c := resumed(t, ckpt, dir)
@@ -202,7 +202,8 @@ func TestRunChatErrors(t *testing.T) {
 		{"no -chat", ckpt, dir, nil, "chat.ckpt is a chat model: want -chat"},
 		{"a prompt", ckpt, dir, []string{"-prompt", "aa"}, "chat.ckpt is a chat model: want -chat"},
 		{"prompts", ckpt, dir, []string{"-prompts"}, "chat.ckpt is a chat model: want -chat"},
-		{"stories", storyCkpt, stories, []string{"-chat", "Tom"}, "-chat on tinystories, which is no chat model"},
+		{"stories", storyCkpt, stories, []string{"-chat", "Tom"}, "-chat or -talk on tinystories, which is no chat model"},
+		{"stories, a conversation", storyCkpt, stories, []string{"-talk"}, "-chat or -talk on tinystories, which is no chat model"},
 		{"a question of the window", ckpt, dir, []string{"-chat", full}, "the prompt of 32 tokens fills the window of 32"},
 		{"a long question", ckpt, dir, []string{"-chat", strings.Repeat("aa ", 30)}, "fills the window of 32"},
 	} {

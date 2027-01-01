@@ -142,6 +142,28 @@ func TestNewTalk(t *testing.T) {
 	checkTalk(t, k)
 }
 
+// TestLimitsOf: D4's numbers at GPT-2's window, where a question has at most
+// 636 ids, and rounded down at one that 8 does not divide; NewTalk takes them
+// at every window from 7 ids on, and not at 6.
+func TestLimitsOf(t *testing.T) {
+	for _, want := range []Limits{
+		{T: 1024, Room: 384, Last: 256, Most: 5},
+		{T: 31, Room: 11, Last: 7, Most: 5},
+	} {
+		if got := LimitsOf(want.T); got != want {
+			t.Errorf("LimitsOf(%d) = %+v, want %+v", want.T, got, want)
+		}
+	}
+	if q := LimitsOf(1024).question(); q != 636 {
+		t.Errorf("at 1,024 a question has at most %d ids, want 636", q)
+	}
+	tmpl := newTemplate(t, 0)
+	for window := 7; window <= 1024; window++ {
+		NewTalk(tmpl, LimitsOf(window))
+	}
+	testutil.MustPanicWith(t, "a window of 6", "chat: NewTalk: {T:6", func() { NewTalk(tmpl, LimitsOf(6)) })
+}
+
 // TestReply: each way that a reply ends (D5), on a question of two ids, which
 // leaves 14 ids of room in a window of 20: what it yields, an id at a time;
 // the ids and the text kept, and the Stop; how many ids it drew; and the
