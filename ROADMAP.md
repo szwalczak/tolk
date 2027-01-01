@@ -1346,10 +1346,17 @@ ids; a history that outgrows the window, its oldest turns dropped whole; a reply
 id and stopped from the page; what a model of 124M parameters can and cannot answer, said on the
 page.
 
-- A conversation: its turns, rendered into ids by phase 12's template, and a reply drawn by
-  `gpt.Generate` until the end of a turn or a cap on its length.
-- The studio's third tab, a conversation with a checkpoint or the fine-tuned GPT-2, each reply
-  streamed over server-sent events as it is drawn, with a stop.
+- A conversation: its turns as the ids that the model read and wrote, in phase 12's template, and
+  a reply drawn until one of the template's tokens, a stop, or the window's end. The oldest
+  exchanges go whole to leave it 3T/8 of the window, and the last one stays while it leaves T/4.
+- A cache that outlives a reply (`gpt.Cache`): each prompt runs only the ids after what it shares
+  with the last one. It keeps the transposed head too, whose 102 ms are most of the wait for a
+  short prompt's first id.
+- How much history to keep: measured on OASST's val by a rule written first, since training had
+  hardly a conversation of more than two exchanges.
+- The studio's third tab, Chat, a conversation with the checkpoint of a chat model, each reply
+  streamed over server-sent events as it is drawn, with a stop; and the same in the terminal,
+  `cmd/sample -talk`.
 - With learned positions no key of the cache survives a slide of the window (phase 9), so past
   the window the remaining history is prefilled again. RoPE (phase 11) is what would let it
   roll. Past the first layer a rolling cache is then a band of attention, not the window
@@ -1404,6 +1411,12 @@ reply streamed as it is drawn; a reply drawn with the cache kept across turns is
 seed, the reply drawn from the whole conversation recomputed, to the bit; past the window the
 oldest turns go whole; the time to the first id and the ids a second are measured at GPT-2's
 shape (phase 10: about 20 ms an id on the CPU).
+
+Plan: `tasks/13-conversation.md` (written and twice reviewed 2027-01-01, on a prototype's
+measurements). On the final model a kept cache gives the first id in 29 to 51 ms, where the whole
+conversation computed again takes 140 to 550, and the same ids. A turn that drops an exchange, about
+half of the later ones in a long conversation, runs its prompt again, in up to half a second. A
+reply is kept as the ids drawn, since 93 of phase 12's 500 encode again to another number of them.
 
 ## Phase 14: A conversation on the desktop
 
