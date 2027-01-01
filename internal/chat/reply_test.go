@@ -46,7 +46,7 @@ func r(a, b, c, bytes int) Reply {
 }
 
 func TestStopString(t *testing.T) {
-	for s, want := range map[Stop]string{Open: "open", EndOfTurn: "end of turn", EndOfText: "end of text", 3: "Stop(3)", -1: "Stop(-1)"} {
+	for s, want := range map[Stop]string{Open: "open", EndOfTurn: "end of turn", EndOfText: "end of text", RoleToken: "role token", Halted: "halted", 5: "Stop(5)", -1: "Stop(-1)"} {
 		if got := s.String(); got != want {
 			t.Errorf("Stop(%d).String() = %q, want %q", int(s), got, want)
 		}
@@ -179,7 +179,7 @@ func TestPlainReplies(t *testing.T) {
 	c := conv("What is a prime?", "A number.", "Why?")
 	var want []uint16
 	for _, s := range []string{"User:", " What is a prime?", "\n", "Assistant:", " A number.", "\n", "User:", " Why?", "\n", "User:"} {
-		want = append(want, m.encode(s)...)
+		want = append(want, encode(m.tok, s)...)
 	}
 	if ids, _ := m.Replies(c); !slices.Equal(ids, append([]uint16{m.eot}, want...)) {
 		t.Errorf("with 60 merges: Replies(%q) = %v, want each piece alone, %v", c, ids, want)
@@ -493,18 +493,25 @@ func TestScorePanics(t *testing.T) {
 }
 
 // script is a Generator that yields its ids in order, whatever the prompt and
-// the generator, and counts the ids that its caller read.
+// the generator, and then panics with fails, if it is not "". It keeps the
+// prompt, and counts the ids that its caller read.
 type script struct {
-	ids  []uint16
-	read int
+	ids    []uint16
+	fails  string
+	prompt []uint16
+	read   int
 }
 
-func (s *script) Generate(*tensor.RNG, []uint16, *nn.Sampler) iter.Seq[uint16] {
+func (s *script) Generate(_ *tensor.RNG, prompt []uint16, _ *nn.Sampler) iter.Seq[uint16] {
+	s.prompt = prompt
 	return func(yield func(uint16) bool) {
 		for _, id := range s.ids {
 			if s.read++; !yield(id) {
 				return
 			}
+		}
+		if s.fails != "" {
+			panic(s.fails)
 		}
 	}
 }
@@ -599,7 +606,7 @@ func TestGPT2Plain(t *testing.T) {
 		label string
 		n     int
 	}{{userLabel, 2}, {assistantLabel, 2}} {
-		if got := p.encode(s.label); len(got) != s.n {
+		if got := encode(p.tok, s.label); len(got) != s.n {
 			t.Errorf("%q encodes to %v, want %d ids", s.label, got, s.n)
 		}
 	}

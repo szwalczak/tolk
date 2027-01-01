@@ -22,12 +22,12 @@
 // While the text fits in the window of T ids, the two draw the same ids (D3).
 //
 // The text is printed as it is drawn: the prompt, "▸", and each character once
-// its bytes are complete, since a token can end inside one (stream). A byte
-// that cannot be UTF-8 prints as U+FFFD, as cmd/train prints a sample. The last
-// line gives the ids drawn, the prefill's time, which is the time to the first
-// id, then the time an id and the ids a second. Sample draws its n ids before
-// any is printed and has no prefill, so its line gives the time an id of all
-// n, the ids after an <|endoftext|> included.
+// its bytes are complete, since a token can end inside one (tokenizer.Partial).
+// A byte that cannot be UTF-8 prints as U+FFFD, as cmd/train prints a sample.
+// The last line gives the ids drawn, the prefill's time, which is the time to
+// the first id, then the time an id and the ids a second. Sample draws its n
+// ids before any is printed and has no prefill, so its line gives the time an
+// id of all n, the ids after an <|endoftext|> included.
 //
 // With -gpt2 in place of -ckpt, the model is GPT-2 (124M), which gpt2.Load
 // reads from -data, where cmd/fetch downloads its four files (D10 of
@@ -461,7 +461,7 @@ func (d *drawer) drawn(t tally) string {
 
 // sample streams to out the sample after the ids of the source's start: the
 // setting, the prompt as the source shows it, "▸" and the text, each character
-// once its bytes are complete (stream), and then the last line.
+// once its bytes are complete (tokenizer.Partial), and then the last line.
 func (d *drawer) sample(out *cli.Printer) {
 	cfg := &d.cfg
 	stops, until := cfg.stop && d.ends != nil, ""
@@ -469,13 +469,14 @@ func (d *drawer) sample(out *cli.Printer) {
 		until = ", to the first " + d.end
 	}
 	out.Printf("%v, seed %d, at most %d %ss by %s%s:\n%s▸", &cfg.sampler, cfg.seed, d.n, d.unit, d.by(), until, d.shown)
-	text := &stream{out: out}
+	var text tokenizer.Partial
+	write := func(id uint16) { out.Printf("%s", text.Add(d.piece(id))) }
 	draw := d.generate
 	if !cfg.cache {
 		draw = d.sampled
 	}
-	t := draw(text, d.start, stops)
-	text.end()
+	t := draw(write, d.start, stops)
+	out.Printf("%s", text.End())
 	line := d.drawn(t)
 	if t.ended {
 		line += ", ended by " + d.end
@@ -492,12 +493,12 @@ func (d *drawer) sample(out *cli.Printer) {
 	out.Printf("\n%s\n", line)
 }
 
-// generate writes into text the ids that Generate draws, at most the source's
-// n, up to the first that ends a sample if stops, which ends it unwritten, and
+// generate gives write the ids that Generate draws, at most the source's n, up
+// to the first that ends a sample if stops, which write does not get, and
 // returns their tally. An id's time runs from the end of the last one's
 // writing to its arrival, so that writing is not counted; the first id's is
 // the prefill.
-func (d *drawer) generate(text *stream, start []uint16, stops bool) tally {
+func (d *drawer) generate(write func(id uint16), start []uint16, stops bool) tally {
 	var t tally
 	if d.n == 0 {
 		return t
@@ -514,7 +515,7 @@ func (d *drawer) generate(text *stream, start []uint16, stops bool) tally {
 			t.ended = true
 			break
 		}
-		text.write(d.piece(id))
+		write(id)
 		if t.drawn == d.n {
 			break
 		}
@@ -523,10 +524,10 @@ func (d *drawer) generate(text *stream, start []uint16, stops bool) tally {
 	return t
 }
 
-// sampled writes into text the source's n ids that Sample draws, up to the
-// first that ends a sample if stops, which ends it unwritten, as Generate's
-// would by causality, and returns their tally, which counts all n.
-func (d *drawer) sampled(text *stream, start []uint16, stops bool) tally {
+// sampled gives write the source's n ids that Sample draws, up to the first
+// that ends a sample if stops, which write does not get, as Generate's would be
+// by causality, and returns their tally, which counts all n.
+func (d *drawer) sampled(write func(id uint16), start []uint16, stops bool) tally {
 	began := d.now()
 	ids := d.m.Sample(tensor.NewRNG(d.cfg.seed), start, d.n, &d.cfg.sampler)
 	t := tally{drawn: len(ids), spent: d.now().Sub(began)}
@@ -535,7 +536,7 @@ func (d *drawer) sampled(text *stream, start []uint16, stops bool) tally {
 			t.ended = true
 			break
 		}
-		text.write(d.piece(id))
+		write(id)
 	}
 	return t
 }

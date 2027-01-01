@@ -28,17 +28,19 @@ type Reply struct {
 	Bytes     int
 }
 
-// Stop is how a reply drawn ended (Draw).
+// Stop is how a reply drawn ended (Draw, Talk.Reply).
 type Stop int
 
 const (
 	Open      Stop = iota // it did not end within the ids drawn: the window is full
 	EndOfTurn             // the format's end of a turn: <|end|>, or "\nUser:" in the plain template
-	EndOfText             // <|endoftext|>, which ends a reply in the plain template
+	EndOfText             // <|endoftext|>, which ends a reply in the plain template and in a Talk
+	RoleToken             // <|user|> or <|assistant|>, which end a reply in a Talk
+	Halted                // the caller of Talk.Reply stopped it
 )
 
-// String returns "open", "end of turn" or "end of text", and Stop(n) for any
-// other value.
+// String returns "open", "end of turn", "end of text", "role token" or
+// "halted", and Stop(n) for any other value.
 func (s Stop) String() string {
 	switch s {
 	case Open:
@@ -47,6 +49,10 @@ func (s Stop) String() string {
 		return "end of turn"
 	case EndOfText:
 		return "end of text"
+	case RoleToken:
+		return "role token"
+	case Halted:
+		return "halted"
 	}
 	return fmt.Sprintf("Stop(%d)", int(s))
 }
@@ -142,12 +148,6 @@ func NewPlain(tok *tokenizer.BPE) (*Plain, error) {
 	return &Plain{tok, uint16(eot)}, nil
 }
 
-// encode returns the ids of s, encoded alone.
-func (p *Plain) encode(s string) []uint16 {
-	ids, _ := p.tok.Encode(s) // a BPE encodes every string
-	return dataset.Uint16s(ids)
-}
-
 // label returns the label of role. Panics, naming turn k, unless role is User
 // or Assistant.
 func label(role Role, k int) string {
@@ -165,11 +165,11 @@ func label(role Role, k int) string {
 func (p *Plain) write(c Conversation) (ids []uint16, texts []dataset.Range) {
 	ids = []uint16{p.eot}
 	for k, turn := range c {
-		ids = append(ids, p.encode(label(turn.Role, k))...)
+		ids = append(ids, encode(p.tok, label(turn.Role, k))...)
 		lo := len(ids)
-		ids = append(ids, p.encode(" "+turn.Text)...)
+		ids = append(ids, encode(p.tok, " "+turn.Text)...)
 		texts = append(texts, dataset.Range{Lo: lo, Hi: len(ids)})
-		ids = append(ids, p.encode("\n")...)
+		ids = append(ids, encode(p.tok, "\n")...)
 	}
 	return ids, texts
 }
@@ -184,7 +184,7 @@ func (p *Plain) write(c Conversation) (ids []uint16, texts []dataset.Range) {
 // Panics if a turn's role is neither User nor Assistant.
 func (p *Plain) Replies(c Conversation) ([]uint16, []Reply) {
 	ids, texts := p.write(c)
-	ids = append(ids, p.encode(userLabel)...)
+	ids = append(ids, encode(p.tok, userLabel)...)
 	var rs []Reply
 	for k, turn := range c {
 		if turn.Role != Assistant {
@@ -205,7 +205,7 @@ func (p *Plain) Replies(c Conversation) ([]uint16, []Reply) {
 // Panics if a turn's role is neither User nor Assistant.
 func (p *Plain) Prompt(c Conversation) []uint16 {
 	ids, _ := p.write(c)
-	return append(ids, p.encode(assistantLabel)...)
+	return append(ids, encode(p.tok, assistantLabel)...)
 }
 
 // Ended returns the reply of ids, drawn after a Prompt, and how it ended (D12
@@ -362,7 +362,8 @@ func Score(m Scorer, f Format, convs []Conversation) [][]Scored {
 }
 
 // Generator draws the ids after a prompt one at a time, for as long as the
-// caller ranges, as gpt.Model.Generate does.
+// caller ranges, as gpt.Model.Generate does, and gpt.Cache's, which runs only
+// the ids of a prompt that it does not hold.
 type Generator interface {
 	Generate(rng *tensor.RNG, prompt []uint16, s *nn.Sampler) iter.Seq[uint16]
 }

@@ -12,6 +12,11 @@
 // reply drawn until the format's end (D12). Step 12 added the ids of the
 // template's own three tokens, whose rows of C a fine-tune by LoRA trains
 // (Added, D14).
+//
+// Phase 13 (tasks/13-conversation.md) added the conversation itself (talk.go):
+// a Talk keeps its turns as the ids that the model read and wrote, cuts the
+// prompt of the next reply to the whole exchanges that fit the window, and
+// streams the reply as text.
 package chat
 
 import (
@@ -101,21 +106,29 @@ func NewTemplate(tok *tokenizer.BPE) (*Template, error) {
 func (t *Template) Encode(c Conversation) []uint16 {
 	ids := []uint16{t.eot}
 	for k, turn := range c {
-		var open uint16
-		switch turn.Role {
-		case User:
-			open = t.user
-		case Assistant:
-			open = t.assistant
-		default:
+		if turn.Role != User && turn.Role != Assistant {
 			panic(fmt.Sprintf("chat: Encode: turn %d has the role %v, want User or Assistant", k, turn.Role))
 		}
-		text, _ := t.tok.Encode(turn.Text) // a BPE encodes every string
-		ids = append(ids, open)
-		ids = append(ids, dataset.Uint16s(text)...) // every id is below V ≤ MaxVocab
-		ids = append(ids, t.end)
+		ids = t.appendTurn(ids, turn.Role, encode(t.tok, turn.Text))
 	}
 	return ids
+}
+
+// encode returns the ids of text, encoded alone by tok, the tokenizer of a
+// format, whose V ≤ dataset.MaxVocab.
+func encode(tok *tokenizer.BPE, text string) []uint16 {
+	ids, _ := tok.Encode(text) // a BPE encodes every string
+	return dataset.Uint16s(ids)
+}
+
+// appendTurn appends to dst a turn of role, User or Assistant, whose text is
+// the ids text: its role's token, text and <|end|>.
+func (t *Template) appendTurn(dst []uint16, role Role, text []uint16) []uint16 {
+	open := t.user
+	if role == Assistant {
+		open = t.assistant
+	}
+	return append(append(append(dst, open), text...), t.end)
 }
 
 // Decode returns the conversation of ids in the template, the inverse of
