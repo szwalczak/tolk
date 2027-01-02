@@ -713,22 +713,33 @@ func TestTalkBuilt(t *testing.T) {
 		t.Fatal(err)
 	}
 	wait(t, s, Done)
-	noTalk(t, s, ": the model is no chat model; load the checkpoint of a fine-tune on the chat corpus oasst")
+	noTalk(t, s, ": the model is no chat model; load the checkpoint of one trained on the chat corpus oasst")
 }
 
-// TestTalkLoRA (D1): a fine-tune by LoRA talks as it samples in the studio, its
-// adapters beside the weights, unmerged.
-func TestTalkLoRA(t *testing.T) {
-	r := chatRecipe()
-	r.LoRA = 4
-	s, ref := loadedChat(t, r)
-	for i, q := range []string{"aa b", "b", "c c"} {
-		var got []Event
-		if err := s.Say(t.Context(), q, uint64(i+1), plainTop(), collect(t, s, &got)); err != nil {
-			t.Fatal(err)
-		}
-		ref.ask(t, q)
-		ref.same(t, q, s, got, ref.reply(uint64(i+1), plainTop(), 0))
+// TestTalkModels (D1): every model trained on the chat corpus talks, not a whole
+// fine-tune of GPT-2 alone, which TestSay asks: one by LoRA, its adapters beside
+// the weights, unmerged, as it samples in the studio; and a GPT of its own init,
+// which is not GPT-2, and whose status says so to the page.
+func TestTalkModels(t *testing.T) {
+	lora, own := chatRecipe(), chatRecipe()
+	lora.LoRA = 4
+	own.Base = ""
+	for name, r := range map[string]recipe.Recipe{"LoRA": lora, "its own init": own} {
+		t.Run(name, func(t *testing.T) {
+			s, ref := loadedChat(t, r)
+			if st := s.Status(); !st.Chat || st.Recipe.Base != r.Base || st.Recipe.LoRA != r.LoRA {
+				t.Errorf("the status has chat %t, base %q and lora %d, want a chat model of base %q and lora %d",
+					st.Chat, st.Recipe.Base, st.Recipe.LoRA, r.Base, r.LoRA)
+			}
+			for i, q := range []string{"aa b", "b", "c c"} {
+				var got []Event
+				if err := s.Say(t.Context(), q, uint64(i+1), plainTop(), collect(t, s, &got)); err != nil {
+					t.Fatal(err)
+				}
+				ref.ask(t, q)
+				ref.same(t, q, s, got, ref.reply(uint64(i+1), plainTop(), 0))
+			}
+		})
 	}
 }
 

@@ -7,8 +7,9 @@
 // commands, and read what it publishes under a mutex. A run's losses reach the
 // page in nats, with what turns them into bits per byte (tasks/06-bpe.md), the
 // unit that cmd/mlp and cmd/train also report, and the only one in which runs on
-// different tokenizers compare. The page that http.go embeds has two tabs, Train
-// and Sample, and a dialog of help for each of its parts (tasks/07b-studio-ux.md).
+// different tokenizers compare. The page that http.go embeds has three tabs, Train,
+// Sample and Chat, and a dialog of help for each of its parts
+// (tasks/07b-studio-ux.md, and step 6 of tasks/13-conversation.md for Chat).
 // A session saves its model as a checkpoint, loads one, and resumes a run that
 // was stopped (checkpoints.go, step 12 of tasks/08-tinystories.md). It samples
 // at a temperature, with top-k and top-p, through a GPT's cache, and a sample

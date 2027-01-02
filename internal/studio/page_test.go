@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"maps"
 	"math"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"reflect"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"testing"
 
+	"tolk/internal/chat"
 	"tolk/internal/recipe"
 	"tolk/internal/testutil"
 	"tolk/internal/trainer"
@@ -125,9 +127,10 @@ func pageText(t *testing.T, name string) string {
 	return string(b)
 }
 
-// TestPageTabs is D3 of tasks/07b-studio-ux.md: the fragments that the page
-// links to are those of its tabs' panels, and no element has one of them as
-// its id, or the browser would scroll to that element when the tab is shown.
+// TestPageTabs is D3 of tasks/07b-studio-ux.md: the page has the tabs Train,
+// Sample and, since D8 of tasks/13-conversation.md, Chat; the fragments that it
+// links to are those of their panels, and no element has one of them as its id,
+// or the browser would scroll to that element when the tab is shown.
 func TestPageTabs(t *testing.T) {
 	page := pageText(t, "index.html")
 	attr := func(re string) map[string]bool {
@@ -138,9 +141,9 @@ func TestPageTabs(t *testing.T) {
 		return set
 	}
 	tabs, links := attr(`data-tab="([^"]*)"`), attr(`href="#([^"]*)"`)
-	if len(tabs) < 2 || !maps.Equal(tabs, links) {
-		t.Errorf("the page links to the fragments %q, want those of its tabs, %q",
-			slices.Sorted(maps.Keys(links)), slices.Sorted(maps.Keys(tabs)))
+	if want := map[string]bool{"train": true, "sample": true, "chat": true}; !maps.Equal(tabs, want) || !maps.Equal(links, want) {
+		t.Errorf("the page has the tabs %q and links to the fragments %q, want %q",
+			slices.Sorted(maps.Keys(tabs)), slices.Sorted(maps.Keys(links)), slices.Sorted(maps.Keys(want)))
 	}
 	for id := range attr(`\sid="([^"]*)"`) {
 		if tabs[id] {
@@ -333,6 +336,8 @@ func contrast(a, b string) float64 {
 // on the color tokens of style.css itself, every pair that the page draws text
 // with reaches WCAG's AA, 4.5:1, and the focus ring on grey 3:1. Every color
 // token is in a pair or draws no text, so a token added later is measured too.
+// No rule fades text by an opacity, which the pairs would not see, but a
+// disabled button's.
 func TestPageContrast(t *testing.T) {
 	for _, c := range []struct {
 		a, b string
@@ -348,18 +353,24 @@ func TestPageContrast(t *testing.T) {
 			t.Errorf("contrast(%s, %s) = %.4f, want %.2f", c.a, c.b, got, c.want)
 		}
 	}
+	css := pageText(t, "style.css")
 	tokens := map[string]string{}
-	for _, m := range regexp.MustCompile(`--([a-z-]+): (#[0-9a-f]{6});`).FindAllStringSubmatch(pageText(t, "style.css"), -1) {
+	for _, m := range regexp.MustCompile(`--([a-z-]+): (#[0-9a-f]{6});`).FindAllStringSubmatch(css, -1) {
 		tokens[m[1]] = m[2]
+	}
+	for _, m := range regexp.MustCompile(`([^{}]+)\{[^{}]*opacity:`).FindAllStringSubmatch(css, -1) {
+		if rule := strings.TrimSpace(m[1]); rule != "button:disabled" {
+			t.Errorf("the rule %q fades its text, which no pair measures", rule)
+		}
 	}
 	pairs := []struct {
 		fg, bg string
 		min    float64
 	}{
 		{"foreground", "background", 4.5},          // text, and the tab shown
-		{"muted-foreground", "background", 4.5},    // labels of numbers, notes, placeholders
-		{"muted-foreground", "muted", 4.5},         // a sample's prompt, a command in the list of runs, a tab not shown
-		{"foreground", "muted", 4.5},               // code, the run's command
+		{"muted-foreground", "background", 4.5},    // labels of numbers, notes, placeholders, a reply that the model no longer reads
+		{"muted-foreground", "muted", 4.5},         // a sample's prompt, a command in the list of runs, a tab not shown, a question no longer read
+		{"foreground", "muted", 4.5},               // code, the run's command, a question of the conversation
 		{"primary-foreground", "primary", 4.5},     // a primary button
 		{"primary-foreground", "destructive", 4.5}, // Stop
 		{"destructive", "background", 4.5},         // an error line
@@ -412,11 +423,13 @@ func kinds() [][2]string {
 // the server sends and decides: the fields of a recipe with their kinds
 // (kinds), the body of /api/presets, statuses in each state as JSON (D10)
 // with their runs (D15), the states that each action needs (needs), the
-// most runs that the compare chart draws (maxCompare), and the scores of a
+// most runs that the compare chart draws (maxCompare), the scores of a
 // text by a model that has trained, by one that diverged (D18), by a GPT on
-// tokens and by GPT-2 (step 10 of tasks/10-gpt2.md). So the page's tests run
-// on the server's keys, kinds and nulls, its buttons follow the server's
-// states, and it lets no more runs be ticked than Compare draws. The
+// tokens and by GPT-2 (step 10 of tasks/10-gpt2.md), and of a conversation
+// (step 6 of tasks/13-conversation.md) the turns, the streams of a reply and of
+// one that failed, byte for byte, and every way that a reply ends. So the page's
+// tests run on the server's keys, kinds and nulls, its buttons follow the
+// server's states, and it lets no more runs be ticked than Compare draws. The
 // statuses' numbers are made up, but each is a status that a session can show
 // (consistent), among them a run stopped that can be resumed, phase 8's first
 // model on the stories loaded from its checkpoint (step 12 of
@@ -493,6 +506,36 @@ func TestPageData(t *testing.T) {
 		"gpt2": {Pieces: []string{"Once", " upon", " a", " time"}, Tokens: []int{1, 1, 1, 1}, Losses: []float64{6.5, 4.25, 0.125, 0.0625},
 			Mean: 10.9375 / 4, Bits: 10.9375 / (16 * math.Ln2), Uniform: math.Log(50257), Unit: "token"},
 	}
+	// Two exchanges, the second of which dropped the first. The characters of
+	// the replies take one to four bytes, and a text looks like an event.
+	replied := func(text string, tokens int, r Reply) Turn {
+		return Turn{Role: chat.Assistant.String(), Text: text, Tokens: tokens, Reply: &r}
+	}
+	turns := []Turn{
+		{Role: chat.User.String(), Text: "What is a prime?\n<img src=x onerror=alert(1)>", Tokens: 21},
+		replied("A number, **zażółć** 🙂.", 999, Reply{Reading{New: 25}, 7, chat.Open.String(), 0.034, 50.6}),
+		{Role: chat.User.String(), Text: "And <|end|>?", Tokens: 6},
+		replied("No\n\nevent: end\ndata: {}", 1, Reply{Reading{New: 12, Held: 1, Dropped: 2}, 8, chat.EndOfTurn.String(), 0.028, 0}),
+	}
+	streamOf := func(events ...Event) string {
+		rec := httptest.NewRecorder()
+		stream(rec, func(emit func(Event)) error {
+			for _, e := range events {
+				emit(e)
+			}
+			return nil
+		})
+		return rec.Body.String()
+	}
+	last := turns[len(turns)-1]
+	streams := map[string]string{
+		"reply": streamOf(ReplyStart{last.Reply.Reading}, ReplyText{"No"}, ReplyText{"\n\nevent: end\n"}, ReplyText{"zażółć 🙂 \u2028"}, ReplyEnd{last}),
+		"error": streamOf(ReplyStart{last.Reply.Reading}, ReplyError{"a reply: the logits are not finite"}),
+	}
+	var ends []string
+	for e := chat.Open; !strings.HasPrefix(e.String(), "Stop("); e++ {
+		ends = append(ends, e.String())
+	}
 	b, err := json.MarshalIndent(struct {
 		Fields     [][2]string        `json:"fields"`
 		Presets    json.RawMessage    `json:"presets"`
@@ -500,7 +543,10 @@ func TestPageData(t *testing.T) {
 		MaxCompare int                `json:"maxCompare"`
 		Statuses   map[string]Status  `json:"statuses"`
 		Scores     map[string]Score   `json:"scores"`
-	}{kinds(), json.RawMessage(presets), needs, maxCompare, statuses, scores}, "", "  ")
+		Turns      []Turn             `json:"turns"`
+		Streams    map[string]string  `json:"streams"`
+		Ends       []string           `json:"ends"`
+	}{kinds(), json.RawMessage(presets), needs, maxCompare, statuses, scores, turns, streams, ends}, "", "  ")
 	if err != nil {
 		t.Fatal(err)
 	}

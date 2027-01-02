@@ -1,37 +1,45 @@
 // The glue of the studio's page (D2 and D12 of tasks/05b-studio.md): it fills
 // and reads the forms, calls the API with fetch, follows the session's
-// events, and writes into the page what logic.mjs makes of them. It computes
-// nothing itself. No committed test runs it (D2): the checklists of
-// tasks/05b-studio.md and tasks/07b-studio-ux.md do, in headless Chrome.
+// events and the stream of a reply, and writes into the page what logic.mjs
+// makes of them. It computes nothing itself. No committed test runs it (D2): the
+// checklists of tasks/05b-studio.md, tasks/07b-studio-ux.md and
+// tasks/13-conversation.md do, in headless Chrome.
 // Everything that comes from the server is written as text (textContent),
-// never parsed as HTML: a sample or a text scored may well contain "<".
+// never parsed as HTML: a sample, a reply or a text scored may well contain "<".
 
 import {
-  bits, by, chartURL, compareURL, enabled, failure, fields, formValues, maxCompare, models, nats, options, reads, readWith,
-  recipe, runRow, runText, sampleBody, scorePieces, switched, tabOf,
+  atEnd, bits, by, chartURL, chatBody, chatModel, compareURL, enabled, eventReader, failure, fields, formValues, lastReply,
+  maxCompare, models, nats, nextSeed, options, reads, readWith, recipe, runRow, runText, sampleBody, scorePieces, sends,
+  switched, tabOf, turnRows, waitingText, windowText,
 } from "./logic.mjs";
 
 const $ = (id) => document.getElementById(id);
 // The forms go by their names: an id that a tab's fragment named would be
 // scrolled to (D3 of tasks/07b-studio-ux.md).
 const recipeForm = document.forms.recipe, sampleForm = document.forms.sample, scoreForm = document.forms.score;
-const checkpointForm = document.forms.checkpoint;
+const checkpointForm = document.forms.checkpoint, chatForm = document.forms.chat;
 
-// call sends a request to the API's path, with body as JSON unless it is
-// undefined, and returns the answer's JSON. It throws an Error with the
-// answer's message (failure) for an answer that is not 2xx, and fetch's
-// TypeError when the studio does not answer.
-async function call(method, path, body) {
+// request sends a request to the API's path, with body as JSON unless it is
+// undefined, and returns its answer, once its head has come. It throws an Error
+// with the answer's message (failure) for an answer that is not 2xx, fetch's
+// TypeError when the studio does not answer, and the reason of signal, if there
+// is one, when it aborts the request.
+async function request(method, path, body, signal) {
   const res = await fetch(path, {
     method,
     headers: method === "POST" ? {"Content-Type": "application/json"} : {},
     body: body === undefined ? undefined : JSON.stringify(body),
+    signal,
   });
-  const text = await res.text();
   if (!res.ok) {
-    throw new Error(failure(res.status, text));
+    throw new Error(failure(res.status, await res.text()));
   }
-  return JSON.parse(text);
+  return res;
+}
+
+// call sends a request (request) and returns its answer's JSON.
+async function call(method, path, body) {
+  return (await request(method, path, body)).json();
 }
 
 // act runs f, the action of a button, and writes the message of what it
@@ -89,12 +97,20 @@ function showFields() {
 // bar, which repeats three of its fields and whose dot takes its color from
 // the state; the buttons that the status enables, the charts, and the list of
 // runs. While the session has no model, the parts that show one are hidden,
-// and the Sample tab's line that says so is shown. What the page shows of a
-// model that has gone is forgotten.
+// and the Sample tab's line that says so is shown, as the Chat tab's is without a
+// chat model. What the page shows of a model that has gone is forgotten, and a
+// conversation that has changed is read again.
 function show(st) {
+  latest = st;
   if (st.built !== built) {
     built = st.built;
+    talked = "";
     forget();
+  }
+  const talk = `${st.said} ${st.state}`;
+  if (talk !== talked && asking === null) {
+    talked = talk;
+    readTurns();
   }
   for (const [key, text] of Object.entries(runText(st))) {
     for (const field of document.querySelectorAll(`[data-run="${key}"]`)) {
@@ -102,16 +118,28 @@ function show(st) {
     }
   }
   $("bar").dataset.state = st.state;
-  for (const button of document.querySelectorAll("button[data-action]")) {
-    button.disabled = !enabled(st, button.dataset.action);
-  }
+  showButtons();
   const empty = st.state === "empty";
   for (const part of document.querySelectorAll(".model")) {
     part.hidden = empty;
   }
   $("no-model").hidden = !empty;
-  charts(st);
+  $("no-chat").hidden = st.chat;
+  charts();
   showRuns(st.runs);
+}
+
+// latest is the last status shown.
+let latest = null;
+
+// showButtons enables the buttons that the latest status and the turns shown
+// allow. From the moment this page asks a question the session is as good as
+// replying, whose status comes a little later.
+function showButtons() {
+  const st = asking === null ? latest : {...latest, state: "replying"};
+  for (const button of document.querySelectorAll("button[data-action]")) {
+    button.disabled = !enabled(st, button.dataset.action, turns.length);
+  }
 }
 
 // built is the number of the session's model whose sample and score the page
@@ -120,13 +148,13 @@ function show(st) {
 let built = 0;
 
 // forget hides the sample drawn and the text scored by the session's model,
-// and empties the error lines of their sections, once that model is another.
-// GPT-2's stay, since GPT-2 does not change. The prompt and the text stay in
-// their forms.
+// and empties the error lines of their sections and of the Chat tab, once that
+// model is another. GPT-2's stay, since GPT-2 does not change. The prompt, the
+// text and the question stay in their forms.
 function forget() {
   result("drawn", "").hidden = result("scored", "").hidden = true;
   $("scores").hidden = result("scored", "gpt2").hidden;
-  $("sample-error").textContent = $("score-error").textContent = "";
+  $("sample-error").textContent = $("score-error").textContent = $("chat-error").textContent = "";
 }
 
 // The blocks of the last sample ("drawn") and the last score ("scored") of
@@ -155,16 +183,15 @@ function modelOf(e) {
   return e.submitter?.dataset.action === "gpt2" ? "gpt2" : "";
 }
 
-// The charts are fetched again at most once a second (D2): latest is the
-// last status shown, timer the swap that waits for its second, swapped the
-// time of the last swap, and version makes each swap's URLs new.
-let latest = null, timer = 0, swapped = 0, version = 0;
+// The charts are fetched again at most once a second (D2): timer is the swap
+// that waits for its second, swapped the time of the last swap, and version
+// makes each swap's URLs new.
+let timer = 0, swapped = 0, version = 0;
 
-// charts swaps the charts for those of st: at once if the last swap was a
-// second ago or more, and otherwise once that second has passed, with the
-// latest status by then.
-function charts(st) {
-  latest = st;
+// charts swaps the charts for those of the latest status: at once if the last
+// swap was a second ago or more, and otherwise once that second has passed,
+// with the latest status by then.
+function charts() {
   if (timer === 0) {
     timer = setTimeout(swap, Math.max(0, swapped + 1000 - Date.now()));
   }
@@ -289,6 +316,122 @@ function showScore(model, sc) {
   block.hidden = $("scores").hidden = false;
 }
 
+// The Chat tab (D8 of tasks/13-conversation.md). The server holds the
+// conversation (D2 there), and the page shows it as the server has it: it reads
+// the turns again whenever the status says that they have changed, and never
+// makes one up. While this page asks, it reads them once the question stands
+// among them and once the reply does, and writes the reply's text as it comes.
+
+// turns are the turns shown, and talked what the status said of them when they
+// were last read for it, the number of their changes and the state, in which a
+// question may wait: "" for not yet, of the model built. asking is the
+// AbortController of the question that this page has asked, with begun once its
+// reply has, until the reply has ended, and null for none. follows is whether the
+// box of the turns shows the end of them, and so stays there as they grow (atEnd);
+// and readings counts the reads of the turns.
+let turns = [], talked = "", asking = null, follows = true, readings = 0;
+
+// readTurns reads the turns and shows them (showTurns), unless another read has
+// begun since. The seed goes on from the last reply's, by its default: a seed
+// that was typed, or that this page's own question moved on (ask), stays. A
+// studio that does not answer is not told here: the header says so, and the first
+// status after it reads the turns again.
+async function readTurns(read) {
+  const reading = ++readings;
+  const answer = await call("GET", "/api/chat").catch(() => null);
+  if (answer !== null && reading === readings) {
+    turns = answer.turns;
+    chatForm.elements.seed.defaultValue = nextSeed(turns);
+    showTurns(read);
+    showButtons();
+  }
+}
+
+// showTurns writes the turns into their box, or the introduction of the model
+// (chatModel) if there are none, and the line on the window: by read, what the
+// model read for the reply that is being drawn, or else for the last one. The line
+// that says what is no longer read stands after the turns that it dropped. A reply
+// that grows is busy, so that a screen reader waits until it is whole.
+function showTurns(read = lastReply(turns)) {
+  const dropped = read?.dropped ?? 0, {author, about} = chatModel(latest);
+  const rows = turnRows(turns, dropped, waitingText(latest.state, asking !== null), author);
+  const blocks = rows.map(({role, who, text, line, unread}) => {
+    const block = $("turn").content.firstElementChild.cloneNode(true);
+    block.dataset.role = role;
+    block.classList.toggle("unread", unread);
+    block.querySelector("h3").textContent = who;
+    block.querySelector(".said").textContent = text;
+    block.querySelector(".line").textContent = line;
+    return block;
+  });
+  if (dropped > 0) {
+    blocks.splice(dropped, 0, $("unread").content.firstElementChild.cloneNode(true));
+  }
+  $("turns").replaceChildren(...blocks);
+  $("turns").ariaBusy = asking !== null;
+  $("turns").hidden = turns.length === 0;
+  $("chat-intro").hidden = turns.length > 0;
+  $("chat-model").textContent = about;
+  $("chat-window").textContent = latest.chat ? windowText(latest.recipe.context, read) : "";
+  follow();
+}
+
+// follow shows the end of the turns, if the box showed it before they grew.
+function follow() {
+  if (follows) {
+    $("turns").scrollTop = $("turns").scrollHeight;
+  }
+}
+
+// ask asks the question of the chat form, or draws another reply to the last
+// one, for the action "say" or "again", and follows the reply to its end. The
+// question leaves its box, and the seed moves on, once the session has taken
+// them. It throws what the server refuses, and the error of a reply that failed.
+async function ask(action) {
+  const body = chatBody(action, Object.fromEntries(new FormData(chatForm)));
+  asking = new AbortController();
+  follows = true;
+  showButtons();
+  try {
+    const answer = await request("POST", `/api/chat/${action}`, body, asking.signal);
+    const events = eventReader();
+    for (const stream = answer.body.getReader(); ;) {
+      const {done, value} = await stream.read();
+      if (done) {
+        return;
+      }
+      for (const {name, data} of events(value)) {
+        if (name === "start") {
+          asking.begun = true;
+          if (chatForm.elements.text.value === body.text) { // not Again's, nor one typed while the question waited
+            chatForm.elements.text.value = "";
+          }
+          chatForm.elements.seed.value = body.seed + 1;
+          await readTurns(data);
+        } else if (name === "text") {
+          $("turns").lastElementChild.querySelector(".said").append(data.text);
+          follow();
+        } else if (name === "error") {
+          throw new Error(data.error);
+        }
+      }
+    }
+  } finally {
+    asking = null;
+    await readTurns(); // and the buttons with them
+  }
+}
+
+// halt ends the reply that is being drawn, this page's or another's. A question
+// of this page that still waits, behind a sample, is taken back.
+async function halt() {
+  if (asking !== null && !asking.begun) {
+    asking.abort(new Error("stopped before it was asked"));
+  } else {
+    await call("POST", "/api/chat/stop");
+  }
+}
+
 // listCheckpoints fills the list of checkpoints with the names that the
 // studio has (Session.Checkpoints), and chooses chosen if it is one of them,
 // or else the one chosen before, if it is still there.
@@ -302,9 +445,10 @@ async function listCheckpoints(chosen = checkpointForm.elements.file.value) {
 }
 
 // showTab shows the tab that the URL's fragment names (tabOf), hides the
-// other, and marks the link of the tab shown as the page's current one. The
+// others, and marks the link of the tab shown as the page's current one. The
 // fragment is the only place the tab is kept: a reload keeps it, and Back and
-// Forward move between the tabs (D3 of tasks/07b-studio-ux.md).
+// Forward move between the tabs (D3 of tasks/07b-studio-ux.md). A box that is not
+// shown does not scroll, so the turns that came meanwhile are followed here.
 function showTab() {
   const tab = tabOf(location.hash);
   for (const panel of document.querySelectorAll("[data-tab]")) {
@@ -313,6 +457,7 @@ function showTab() {
   for (const link of document.querySelectorAll("nav a")) {
     link.ariaCurrent = link.hash === `#${tab}` ? "page" : null;
   }
+  follow();
 }
 
 showTab();
@@ -428,4 +573,27 @@ scoreForm.addEventListener("submit", (e) => {
   act($("score-error"), async () => {
     showScore(model, await call("POST", "/api/score", {model, text: scoreForm.elements.text.value}));
   });
+});
+
+// The conversation (D8 of tasks/13-conversation.md). Each of its buttons leaves
+// the focus in the question's box, since the one pressed is disabled by what it
+// did.
+const chatActions = {say: () => ask("say"), halt, again: () => ask("again"), new: () => call("POST", "/api/chat/new")};
+for (const [action, f] of Object.entries(chatActions)) {
+  chatForm.querySelector(`[data-action="${action}"]`).addEventListener("click", (e) => {
+    e.preventDefault();
+    chatForm.elements.text.focus();
+    act($("chat-error"), f);
+  });
+}
+chatForm.elements.text.addEventListener("keydown", (e) => {
+  if (sends(e)) {
+    e.preventDefault();
+    chatForm.querySelector('[data-action="say"]').click();
+  }
+});
+let scrolled = 0; // where the box of the turns stood at its last scroll
+$("turns").addEventListener("scroll", () => {
+  follows = atEnd($("turns"), scrolled);
+  scrolled = $("turns").scrollTop;
 });

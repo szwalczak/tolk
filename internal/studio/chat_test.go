@@ -64,7 +64,8 @@ func chatCheckpoint(t *testing.T, ckptDir, name string) string {
 	return chatCheckpointOf(t, ckptDir, name, chatRecipe())
 }
 
-// chatCheckpointOf is chatCheckpoint of the fine-tune r.
+// chatCheckpointOf is chatCheckpoint of the recipe r: a fine-tune, or without a
+// base a GPT of its own init on the same conversations.
 func chatCheckpointOf(t *testing.T, ckptDir, name string, r recipe.Recipe) string {
 	t.Helper()
 	dir, _ := gpt2test.ChatFiles(t, gpt2test.Random(chatShape, 3), chat.OASST, recipe.GPT2ChatTokens, gpt2test.Conversations(40, 4))
@@ -73,12 +74,14 @@ func chatCheckpointOf(t *testing.T, ckptDir, name string, r recipe.Recipe) strin
 		t.Fatal(err)
 	}
 	x := recipe.New(r, c)
-	base, tok, err := gpt2.Load(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := x.FromBase(c, base, tok); err != nil {
-		t.Fatal(err)
+	if r.Base != "" {
+		base, tok, err := gpt2.Load(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := x.FromBase(c, base, tok); err != nil {
+			t.Fatal(err)
+		}
 	}
 	x.TC.Save = func(st trainer.State) error {
 		if st.Step != 40 {

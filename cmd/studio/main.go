@@ -2,15 +2,17 @@
 // a page on which one builds a model of any recipe that cmd/mlp or cmd/train
 // runs, trains it while its charts grow, stops it, samples from it and scores a
 // text with it, before, during and after its run, and compares the val losses
-// of the runs that have ended. Making a model and using it go on two tabs, and
-// a "?" beside each part of the page explains it (tasks/07b-studio-ux.md). A
-// model is saved as a checkpoint, loaded, and its run resumed, with the files of
-// cmd/train's -save and -resume (step 12 of tasks/08-tinystories.md). Beside the
-// session's model, GPT-2 samples and scores, read from -data as cmd/fetch
+// of the runs that have ended. Making a model, using it and talking with it go on
+// three tabs, and a "?" beside each part of the page explains it
+// (tasks/07b-studio-ux.md). A model is saved as a checkpoint, loaded, and its run
+// resumed, with the files of cmd/train's -save and -resume (step 12 of
+// tasks/08-tinystories.md). Beside the session's model, GPT-2 samples and scores, read from -data as cmd/fetch
 // downloads it, without training (step 10 of tasks/10-gpt2.md). A fine-tune's
 // checkpoint loads too, a chat model, which samples a continuation of its
 // chat template, each special token shown by its name; the fine-tune itself
-// trains in cmd/train (step 11 of tasks/12-finetune.md).
+// trains in cmd/train (step 11 of tasks/12-finetune.md). With a chat model the
+// Chat tab holds a conversation, each reply shown as it is drawn (step 6 of
+// tasks/13-conversation.md).
 //
 // Usage:
 //
@@ -28,7 +30,7 @@
 //
 //	go run ./cmd/studio
 //	go run ./cmd/studio -addr 127.0.0.1:9000 -open=false
-//	go run ./cmd/studio -checkpoints checkpoints/phase12   # phase 12's chat model, final.ckpt, to Load
+//	go run ./cmd/studio -checkpoints checkpoints/phase12   # phase 12's chat model, final.ckpt, to Load and talk with
 package main
 
 import (

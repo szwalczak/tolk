@@ -128,7 +128,7 @@ func (k *talk) publish() {
 func (m *model) allowsTalk(a action) error {
 	switch {
 	case m.corpus.Chat == nil:
-		return fmt.Errorf("%w: %s: the model is no chat model; load the checkpoint of a fine-tune on the chat corpus %s (D1 of tasks/13-conversation.md)",
+		return fmt.Errorf("%w: %s: the model is no chat model; load the checkpoint of one trained on the chat corpus %s (D1 of tasks/13-conversation.md)",
 			ErrState, a, chat.OASST)
 	case m.diverged:
 		return fmt.Errorf("%w: %s: the model diverged at step %d", ErrState, a, m.step())

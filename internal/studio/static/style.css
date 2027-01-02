@@ -221,8 +221,9 @@ main {
   }
 }
 
-/* The Sample tab: the sample over the score, in one column. */
-[data-tab="sample"] {
+/* The Sample tab, the sample over the score, and the Chat tab, each in one
+   column. */
+[data-tab="sample"], [data-tab="chat"] {
   max-width: 48rem;
   margin: 0 auto;
 }
@@ -452,8 +453,8 @@ button.close {
 }
 
 /* Five numbers, Sample and Sample GPT-2 fit the card's 45rem at 5.25rem
-   each. */
-#sample-part .row label {
+   each, and the chat's three are as wide. */
+#sample-part .row label, #chat-part .row label {
   width: 5.25rem;
 }
 
@@ -548,6 +549,72 @@ pre.sample, pre.score {
 
 .score span.unknown {
   outline: 1px dashed var(--input);
+}
+
+/* The conversation (D8 of tasks/13-conversation.md): a box that scrolls once
+   its turns are taller than what the window leaves beside the header and the
+   form, about 28rem, so that the question stays in sight under them. Its padding
+   keeps the text clear of a scrollbar drawn over it. The text of a turn keeps its
+   breaks and spaces. */
+#turns {
+  max-height: max(16rem, 100vh - 28rem);
+  margin-bottom: 1rem;
+  padding-right: 0.75rem;
+  overflow-y: auto;
+}
+
+#turns > * + * {
+  margin-top: 1rem;
+}
+
+#chat-intro {
+  margin-bottom: 1.25rem;
+}
+
+#chat-intro p:first-child, #chat-model:empty + p {
+  margin-top: 0;
+}
+
+.turn h3 {
+  margin: 0;
+  font-size: 0.875rem;
+  font-weight: 600;
+}
+
+.said {
+  margin-top: 0.25rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.turn[data-role="user"] .said {
+  padding: 0.5rem 0.75rem;
+  border-radius: var(--radius);
+  background: var(--muted);
+}
+
+.line {
+  margin-top: 0.25rem;
+  font-size: 0.8125rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.said:empty, .line:empty, #chat-model:empty {
+  display: none;
+}
+
+/* A turn that the model no longer reads: grey, not faded, so that its contrast
+   is a pair of tokens, on white and on a question's grey; and after the last of
+   them the line that says so. */
+.turn.unread {
+  color: var(--muted-foreground);
+}
+
+.unread-line {
+  padding-top: 0.5rem;
+  border-top: 1px dashed var(--input);
+  color: var(--muted-foreground);
+  font-size: 0.8125rem;
 }
 
 /* The charts, drawn by plot on its own surface. */

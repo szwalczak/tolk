@@ -14,6 +14,7 @@
   <nav aria-label="Tabs">
     <a href="#train" aria-current="page">Train</a>
     <a href="#sample">Sample</a>
+    <a href="#chat">Chat</a>
   </nav>
   <p id="bar"><span data-run="state"></span><span class="model" hidden> · step <span data-run="steps"></span> ·
     val <span data-run="val"></span></span></p>
@@ -210,6 +211,45 @@
   </div>
 </section>
 </div>
+<div data-tab="chat" class="column" hidden>
+<p id="no-chat" class="alert" hidden>There is no chat model yet. Only a model trained on conversations replies; any
+  other, GPT-2 itself among them, continues a text, on the <a href="#sample">Sample</a> tab. Load the checkpoint of a
+  chat model on the <a href="#train">Train</a> tab: phase 12's is <code>final</code>, in the list of a studio started
+  by <code>go run ./cmd/studio -checkpoints checkpoints/phase12</code>.</p>
+<section id="chat-part" class="card">
+  <div class="title"><h2>Chat</h2>
+    <button type="button" class="help" data-help="help-chat" aria-label="About Chat">?</button></div>
+  <!-- The introduction, until the conversation has a turn (D8 of tasks/13-conversation.md): the model that is
+       loaded, which app.js writes, and what holds of every chat model. -->
+  <div id="chat-intro">
+    <p id="chat-model"></p>
+    <p>Take nothing that a chat model says here for true: of 52 replies of phase 12's final model, fluent as they are, 2
+      had their facts right.</p>
+    <p>The model reads what was said before, as far as its window goes, and the last exchange leaks into the next
+      reply. So a question on another subject is better asked after New, which empties the conversation.</p>
+  </div>
+  <!-- The turns. A box that scrolls, which the keyboard reaches; the line stands after those that the model no
+       longer reads, which are greyed. -->
+  <div id="turns" role="log" aria-label="The conversation" tabindex="0" hidden></div>
+  <template id="turn"><article class="turn"><h3></h3><p class="said"></p><p class="line muted"></p></article></template>
+  <template id="unread"><p class="unread-line">The model no longer reads the turns above this line.</p></template>
+  <form name="chat">
+    <label>question
+      <textarea name="text" rows="2" placeholder="Enter sends it, Shift+Enter breaks the line"></textarea></label>
+    <div class="row">
+      <label>temp τ <input name="temp" value="1" inputmode="decimal"></label>
+      <label>top-p <input name="topp" value="0.95" inputmode="decimal"></label>
+      <label>seed <input name="seed" value="1" inputmode="numeric"></label>
+      <button data-action="say" disabled>Send</button>
+      <button type="button" data-action="halt" class="destructive" disabled>Stop</button>
+      <button type="button" data-action="again" class="outline" disabled>Again</button>
+      <button type="button" data-action="new" class="outline" disabled>New</button>
+    </div>
+    <p id="chat-window" class="muted"></p>
+    <p class="error" id="chat-error"></p>
+  </form>
+</section>
+</div>
 </main>
 
 <!-- The help (D4 of tasks/07b-studio-ux.md): a dialog for each part of the page, opened by its "?". Each entry
@@ -302,8 +342,9 @@
         runs. Its corpus and its tokens must be in <code>data/</code>, and a corpus of stories takes a few seconds
         to load. A checkpoint of <code>cmd/train -precision</code> samples, scores and resumes in its precision,
         which the run panel's command names, but the form has no field for it: Build makes a model in float32. A
-        fine-tune's checkpoint, phase 12's chat model of 1.5 GB, samples and scores here, but it neither resumes
-        nor is built here: <code>cmd/train</code> trains its masked passes from GPT-2, and the form has no field
+        fine-tune's checkpoint, phase 12's chat model of 1.5 GB, samples and scores here, and the Chat tab holds a
+        conversation with it, which ends when another model is loaded or built. But it neither resumes nor is built
+        here: <code>cmd/train</code> trains its masked passes from GPT-2, and the form has no field
         for its base, its budget or the corpus <code>oasst</code>. Phase 12's final model is in
         <code>checkpoints/phase12/</code>: <code>go run ./cmd/studio -checkpoints checkpoints/phase12</code>.</dd>
     </dl>
@@ -743,14 +784,14 @@
       and draws again. It continues the prompt; it does not answer it. A question is only more text to it, and
       what follows is more of the play or the poem. A model that answers is trained further on conversations:
       phase 12's <a href="https://en.wikipedia.org/wiki/Fine-tuning_(deep_learning)" target="_blank">fine-tune</a>
-      of GPT-2, whose checkpoint loads here. Its prompt is a user's turn in its chat template, so what it writes
-      first is its reply. The grey shows the prompt as it reads it, and every special token, there and in the
-      text, is framed and shown by its name: a text that holds the name is only text, never the token. The
-      sample goes on past the <code>&lt;|end|&gt;</code> that closes the reply, into what the model never
-      learned to write, since only the replies and their end were its targets; <code>go run ./cmd/sample
-      -chat</code> stops at it. A sample can be drawn during a run, between two steps, and changes no number of
-      the run. Temperature, top-k and top-p change how each id is drawn: the first reshapes the probabilities,
-      and the other two cut off their tail. Derivation 4 of <code>tasks/03-bigram.md</code>, D9 of
+      of GPT-2, whose checkpoint loads here, and which the Chat tab holds a conversation with. Its prompt is a
+      user's turn in its chat template, so what it writes first is its reply. The grey shows the prompt as it
+      reads it, and every special token, there and in the text, is framed and shown by its name: a text that
+      holds the name is only text, never the token. The sample goes on past the <code>&lt;|end|&gt;</code> that
+      closes the reply, into what the model never learned to write, since only the replies and their end were its
+      targets; <code>go run ./cmd/sample -chat</code> stops at it, as the Chat tab does. A sample can be drawn
+      during a run, between two steps, and changes no number of the run. Temperature, top-k and top-p change how
+      each id is drawn: the first reshapes the probabilities, and the other two cut off their tail. Derivation 4 of <code>tasks/03-bigram.md</code>, D9 of
       <code>tasks/04-mlp.md</code>, D14 of <code>tasks/07-gpt.md</code>, D14 of <code>tasks/09-inference.md</code>,
       D13 of <code>tasks/12-finetune.md</code>.</p>
     <dl>
@@ -843,6 +884,72 @@
         TinyStories' test GPT-2 takes 0.831 bits per byte, and M, 4.3 million parameters trained on the stories,
         0.551. On Shakespeare it is lower, 1.788 against phase 7's GPT's 1.866. Step 8 of
         <code>tasks/10-gpt2.md</code>.</dd>
+    </dl>
+  </div>
+</dialog>
+
+<dialog id="help-chat" aria-labelledby="help-chat-title">
+  <div class="title"><h2 id="help-chat-title">Chat</h2>
+    <form method="dialog"><button class="close" aria-label="Close">×</button></form></div>
+  <div class="text">
+    <p>A conversation with a chat model: a question, its reply, the next question. A chat model is one that
+      <code>cmd/train -corpus oasst</code> trained on the English conversations of
+      <a href="https://en.wikipedia.org/wiki/OpenAssistant" target="_blank">Open Assistant</a>: a
+      <a href="https://en.wikipedia.org/wiki/Fine-tuning_(deep_learning)" target="_blank">fine-tune</a> of
+      <a href="https://en.wikipedia.org/wiki/GPT-2" target="_blank">GPT-2</a>, of all its weights or by LoRA, or a GPT
+      that began from random weights. They taught it the tokens that open and close a turn. Every other model of this
+      page, and GPT-2 itself, has never read them, so it cannot tell a question from a text to go on with: the Sample
+      tab is for those. What a fine-tune of GPT-2 writes is marked as GPT-2's, as OpenAI asks.</p>
+    <p>Phase 12's final model, <code>final</code>, is GPT-2 trained on 3,253 conversations. They taught it the form of a
+      reply, not facts, which it
+      <a href="https://en.wikipedia.org/wiki/Hallucination_(artificial_intelligence)" target="_blank">makes up</a>: of
+      52 replies graded, 34 passed for their topic, their English and their coherence, and 2 had their facts right.
+      Step 10 of <code>tasks/12-finetune.md</code>. The numbers below are that model's.</p>
+    <p>A model has no memory between two replies. At every question it reads the conversation again, in the
+      template of its training, from its first turn on, as far as its
+      <a href="https://en.wikipedia.org/wiki/Context_window" target="_blank">window</a> goes. GPT-2's is 1,024 tokens,
+      which the turns, the question and the reply share. When they no longer fit, the oldest exchanges go, a question
+      with its reply, so that the reply has room: at least 384 tokens, or 256 when the last exchange alone stays. At
+      most five exchanges stay. The turns gone from the window are greyed, and the model knows nothing of them. What
+      it has read before is kept in a cache, so only the new tokens run. D3 and D4 of
+      <code>tasks/13-conversation.md</code>.</p>
+    <p>The studio holds the conversation, not the page. A page that is reloaded, or a second one, shows it again. It
+      ends with New, with another model loaded or built, and with the studio.</p>
+    <dl>
+      <dt>question</dt>
+      <dd data-explains="chat.text">What you say: text, whatever it looks like. <code>&lt;|end|&gt;</code> typed here
+        is seven characters and ends nothing. It may have 636 tokens, about 2,500 characters of English. The last
+        exchange leaks into the next reply: to a question on another subject, 3 to 5 in a hundred of the reply's
+        longer words come from the subject before (step 4 of <code>tasks/13-conversation.md</code>). So ask that
+        question after New.</dd>
+      <dt>temp τ</dt>
+      <dd data-explains="chat.temp">The <a href="https://en.wikipedia.org/wiki/Softmax_function" target="_blank">temperature</a>,
+        as on the Sample tab: below 1 the likely tokens gain, and at 0 the most probable one is drawn every time. Phase
+        12 picked 1 for this model. Lower, it falls into loops, which do not end.</dd>
+      <dt>top-p</dt>
+      <dd data-explains="chat.topp">Draws among the fewest most probable tokens whose probabilities add up to p:
+        <a href="https://en.wikipedia.org/wiki/Top-p_sampling" target="_blank">nucleus sampling</a>. Phase 12 picked
+        0.95, by a sweep of nine settings (step 10 of <code>tasks/12-finetune.md</code>).</dd>
+      <dt>seed</dt>
+      <dd data-explains="chat.seed">Draws the next reply. The same conversation, settings and seed give the same reply.
+        The page adds 1 with every reply, so that no two are drawn alike. The first reply of a conversation is that of
+        <code>go run ./cmd/sample -chat</code> at its seed.</dd>
+      <dt>Send</dt>
+      <dd>Asks the question, as Enter does, and shows the reply as the model draws it, about 50 tokens a second. Until
+        it ends, the studio does nothing else with a model: no sample, no score, no Load.</dd>
+      <dt>Stop</dt>
+      <dd>Ends the reply at the token that is being drawn. What was drawn stays, and the next question follows it.
+        About one reply in ten does not end by itself, and runs until the window is full. Closing the page ends its
+        reply too.</dd>
+      <dt>Again</dt>
+      <dd>Draws another reply to the last question, at the seed shown, in the place of the last one, which is
+        gone.</dd>
+      <dt>New</dt>
+      <dd>Empties the conversation, for a new subject. Nothing of it is kept.</dd>
+      <dt>The line under a reply</dt>
+      <dd>Its tokens, how many were drawn a second after the first, and how it ended if the model did not end it: you
+        stopped it, or it ran out of room. <a href="https://en.wikipedia.org/wiki/Markdown" target="_blank">Markdown</a>
+        shows as its marks, as the model wrote it.</dd>
     </dl>
   </div>
 </dialog>

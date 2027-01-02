@@ -5,16 +5,18 @@
 // They read ../testdata/page.json, which TestPageData keeps equal to what the
 // server sends and decides: the fields of a recipe with their kinds, the
 // presets, a status in each state with its runs, the states that each action
-// needs, the most runs that the compare chart draws, and four scores of a
-// text. They also read index.html, whose elements app.js fills from what
+// needs, the most runs that the compare chart draws, four scores of a text, and
+// the turns of a conversation, the streams of two replies and the ways that one
+// ends. They also read index.html, whose elements app.js fills from what
 // logic.mjs returns.
 
 import {test} from "node:test";
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import {
-  allows, bits, by, chartURL, compareURL, duration, enabled, failure, fields, float, formValues, grouped, maxCompare, models,
-  nats, options, perByte, reads, readWith, recipe, runRow, runText, sampleBody, scorePieces, switched, tabOf, whole,
+  allows, atEnd, bits, by, chartURL, chatBody, chatModel, compareURL, duration, enabled, eventReader, failure, fields, float,
+  formValues, grouped, lastReply, maxCompare, models, nats, nextSeed, options, perByte, reads, readWith, recipe, replyText,
+  runRow, runText, sampleBody, scorePieces, sends, switched, tabOf, turnRows, waitingText, whole, windowText,
 } from "./logic.mjs";
 
 const read = (path) => readFileSync(new URL(path, import.meta.url), "utf8");
@@ -243,17 +245,21 @@ test("a sample's body", () => {
 
 // The buttons of the page, which the elements' test below finds in index.html:
 // the Sample and Score cards have each a button of GPT-2 (step 10 of
-// tasks/10-gpt2.md).
-const buttons = ["build", "train", "resume", "stop", "save", "load", "sample", "gpt2", "score", "gpt2"];
+// tasks/10-gpt2.md). The last four are the Chat tab's: Send, Stop, Again and New
+// (D8 of tasks/13-conversation.md).
+const buttons = [
+  "build", "train", "resume", "stop", "save", "load", "sample", "gpt2", "score", "gpt2", "say", "halt", "again", "new",
+];
 
-test("the buttons that each state allows are those of the server's needs, and Stop while training", () => {
+test("the buttons that each state allows are those of the server's needs, and the Stops while there is something to stop", () => {
   const states = new Set(Object.values(page.needs).flat());
   assert.deepEqual([...states].sort(), ["done", "empty", "ready", "replying", "stopping", "training"]);
   for (const state of states) {
-    for (const action of buttons.filter((b) => b !== "stop")) {
+    for (const action of buttons.filter((b) => b !== "stop" && b !== "halt")) {
       assert.equal(allows(state, action), page.needs[action].includes(state), `${action} while ${state}`);
     }
     assert.equal(allows(state, "stop"), state === "training", `stop while ${state}`);
+    assert.equal(allows(state, "halt"), state === "replying", `the Chat tab's Stop while ${state}`);
   }
   assert.equal(allows("unknown", "build"), false);
 });
@@ -261,7 +267,7 @@ test("the buttons that each state allows are those of the server's needs, and St
 test("a status enables what its state allows, and Resume only when the server says it can go on", () => {
   const {training, stopped, loaded, diverged, ready} = page.statuses;
   for (const st of Object.values(page.statuses)) {
-    for (const action of buttons.filter((b) => b !== "resume")) {
+    for (const action of buttons.filter((b) => !["resume", "say", "again", "new"].includes(b))) {
       assert.equal(enabled(st, action), allows(st.state, action), `${action} while ${st.state}: as its state allows`);
     }
   }
@@ -275,6 +281,19 @@ test("a status enables what its state allows, and Resume only when the server sa
   assert.equal(enabled(ready, "load"), true);
   for (const st of Object.values(page.statuses)) {
     assert.equal(enabled(st, "gpt2"), st.state !== "replying", `GPT-2 while ${st.state}: it needs no model of the session's, but the owner's time`);
+  }
+});
+
+test("a question is for a chat model, and Again and New for a conversation that has begun", () => {
+  const chats = {...page.statuses.replying, state: "done"}, {stopped, replying} = page.statuses;
+  assert.equal(chats.chat, true);
+  assert.equal(stopped.chat, false, "a model that is no chat model, or a chat model that diverged");
+  for (const [st, said, want] of [
+    [chats, 0, ["say"]], [chats, 1, ["say", "again", "new"]], [chats, 4, ["say", "again", "new"]],
+    [stopped, 0, []], [stopped, 4, []],
+    [replying, 1, ["halt"]], [replying, 4, ["halt"]],
+  ]) {
+    assert.deepEqual(["say", "halt", "again", "new"].filter((action) => enabled(st, action, said)), want, `${st.state}, chat ${st.chat}, ${said} turns`);
   }
 });
 
@@ -427,7 +446,7 @@ test("the page has an element for each thing that logic.mjs gives app.js", () =>
   assert.deepEqual(all(/data-action="([^"]+)"/g, html), buttons, "the buttons");
   // A panel for each tab, and a link to each in the nav, in the same order.
   const tabs = all(/data-tab="([^"]+)"/g, html), nav = html.slice(html.indexOf("<nav"), html.indexOf("</nav>"));
-  assert.deepEqual(tabs, ["train", "sample"], "the tabs");
+  assert.deepEqual(tabs, ["train", "sample", "chat"], "the tabs");
   assert.deepEqual(all(/href="#([^"]+)"/g, nav), tabs, "the links to the tabs");
   assert.deepEqual(tabs.map((tab) => tabOf(`#${tab}`)), tabs, "the tab that each link shows");
   // The page as served, before the glue runs, shows the tab of no fragment.
@@ -470,9 +489,168 @@ test("a chart's URL", () => {
 
 test("the tab that a URL's fragment names, and Train for any other", () => {
   for (const [hash, want] of [
-    ["#train", "train"], ["#sample", "sample"], ["", "train"], ["#", "train"], ["#score", "train"], ["#Sample", "train"],
+    ["#train", "train"], ["#sample", "sample"], ["#chat", "chat"], ["", "train"], ["#", "train"], ["#score", "train"], ["#Sample", "train"],
     ["#sample/", "train"], ["#recipe", "train"],
   ]) {
     assert.equal(tabOf(hash), want, hash);
   }
+});
+
+test("the body of a question, and of Again, which has none", () => {
+  const values = {text: " What is a prime?\n", temp: " 1", topp: "0.95", seed: "7"};
+  assert.deepEqual(chatBody("say", values), {text: " What is a prime?\n", seed: 7, temp: 1, topp: 0.95});
+  assert.deepEqual(chatBody("again", values), {seed: 7, temp: 1, topp: 0.95});
+  assert.deepEqual(chatBody("say", {text: "", temp: "-1", topp: "2", seed: "0"}), {text: "", seed: 0, temp: -1, topp: 2},
+    "what the server refuses, a blank question among it, is the server's to refuse");
+  for (const [key, text, message] of [
+    ["seed", "-1", /^seed: want a whole number/], ["temp", "", /^temp: want a number, not ""/], ["topp", "0,95", /^topp: want a number/],
+  ]) {
+    assert.throws(() => chatBody("again", {...values, [key]: text}), {message}, `${key} ${text}`);
+  }
+});
+
+test("the page starts from the sampler that phase 12 picked, and from the seed of a conversation without replies", () => {
+  const html = read("./index.html"), form = html.slice(html.indexOf('<form name="chat">'));
+  const values = Object.fromEntries(["temp", "topp", "seed"].map((key) =>
+    [key, form.match(new RegExp(`<input name="${key}" value="([^"]*)"`))[1]]));
+  assert.deepEqual(chatBody("again", values), {seed: nextSeed([]), temp: 1, topp: 0.95});
+});
+
+test("Enter sends, Shift+Enter breaks the line, and an Enter that composes a character does neither", () => {
+  const key = {key: "Enter", shiftKey: false, isComposing: false};
+  assert.equal(sends(key), true);
+  assert.equal(sends({...key, shiftKey: true}), false);
+  assert.equal(sends({...key, isComposing: true}), false);
+  assert.equal(sends({...key, key: "a"}), false);
+});
+
+// The events of page.streams as the page should read them.
+const read12 = {new: 12, held: 1, dropped: 2};
+const streamed = {
+  reply: [
+    {name: "start", data: read12}, {name: "text", data: {text: "No"}}, {name: "text", data: {text: "\n\nevent: end\n"}},
+    {name: "text", data: {text: "zażółć 🙂 \u2028"}}, {name: "end", data: page.turns[3]},
+  ],
+  error: [{name: "start", data: read12}, {name: "error", data: {error: "a reply: the logits are not finite"}}],
+};
+
+test("a stream of events is read the same wherever its bytes are cut", () => {
+  for (const [name, want] of Object.entries(streamed)) {
+    const bytes = new TextEncoder().encode(page.streams[name]);
+    const readAll = (chunks) => {
+      const reader = eventReader();
+      return chunks.flatMap((chunk) => reader(chunk));
+    };
+    assert.deepEqual(readAll([bytes]), want, `${name}, whole`);
+    for (let i = 0; i <= bytes.length; i++) {
+      assert.deepEqual(readAll([bytes.slice(0, i), bytes.slice(i)]), want, `${name}, cut at byte ${i}`);
+    }
+    for (const size of [1, 2, 3, 7, 64]) {
+      const chunks = Array.from({length: Math.ceil(bytes.length / size)}, (_, i) => bytes.slice(i * size, (i + 1) * size));
+      assert.deepEqual(readAll(chunks), want, `${name}, in chunks of ${size}`);
+    }
+  }
+});
+
+test("an event comes with its last byte, and not before; two readers share nothing", () => {
+  const bytes = new TextEncoder().encode(page.streams.error), end = page.streams.error.indexOf("\n\n") + 2;
+  const one = eventReader(), other = eventReader();
+  assert.deepEqual(one(bytes.slice(0, end - 1)), []);
+  assert.deepEqual(other(bytes.slice(0, end)), [streamed.error[0]]);
+  assert.deepEqual(one(bytes.slice(end - 1, end)), [streamed.error[0]]);
+  assert.deepEqual(one(new Uint8Array()), []);
+});
+
+test("the line under a reply: its tokens, its speed if it is known, and an end that is not the model's own", () => {
+  const [, long, , short] = page.turns;
+  assert.equal(replyText(long), "999 tokens, 51 a second, ran out of room");
+  assert.equal(replyText(short), "1 token");
+  const ended = (end) => replyText({tokens: 148, reply: {...long.reply, end}});
+  const want = {
+    open: ", ran out of room", "end of turn": "", "end of text": ", ended by <|endoftext|>", "role token": ", ended by a role's token",
+    halted: ", stopped by you",
+  };
+  assert.deepEqual(page.ends.toSorted(), Object.keys(want).sort(), "every way that the server's replies end");
+  for (const end of page.ends) {
+    assert.equal(ended(end), `148 tokens, 51 a second${want[end]}`, end);
+  }
+  assert.equal(ended("Stop(9)"), "148 tokens, 51 a second, Stop(9)", "an end that the page does not know");
+  assert.equal(replyText({tokens: 0, reply: {...short.reply, end: "halted"}}), "0 tokens, stopped by you");
+  assert.equal(replyText({tokens: 1234, reply: short.reply}), "1,234 tokens");
+});
+
+test("the model that replies is the one loaded: GPT-2 is named for its fine-tunes alone", () => {
+  const {replying, loaded, empty} = page.statuses, {base, ...own} = replying.recipe;
+  assert.equal(base, "gpt2");
+  const people = "on English conversations that people wrote for Open Assistant.";
+  const tuned = {
+    author: "GPT-2, fine-tuned",
+    about: `This is a conversation with GPT-2, OpenAI's model of 2019, trained further ${people} It has 124,442,112 parameters.`,
+  };
+  assert.deepEqual(chatModel(replying), tuned);
+  assert.deepEqual(chatModel({...replying, recipe: {...replying.recipe, lora: 8}}), tuned, "a LoRA's is GPT-2 too");
+  assert.deepEqual(chatModel({...replying, recipe: own, params: 1625184}), {
+    author: "GPT, trained here",
+    about: `This is a conversation with a GPT trained from random weights ${people} It has 1,625,184 parameters.`,
+  });
+  for (const st of [loaded, empty]) { // a model of stories, and none
+    assert.deepEqual(chatModel(st), {author: "", about: ""}, st.state);
+  }
+  // What the page says of every chat model names none as the one that replies.
+  const html = read("./index.html"), intro = html.slice(html.indexOf('<div id="chat-intro">'), html.indexOf('<div id="turns"'));
+  assert.match(intro, /<p id="chat-model"><\/p>/);
+  assert.doesNotMatch(intro, /GPT/);
+});
+
+test("the rows of a conversation: who wrote each turn, its text as it is, and the turns no longer read", () => {
+  const [q1, a1, q2, a2] = page.turns, you = {role: "user", who: "You", line: ""};
+  const model = {role: "assistant", who: "a model"};
+  assert.deepEqual(turnRows(page.turns, 2, "x", "a model"), [
+    {...you, text: q1.text, unread: true}, {...model, text: a1.text, line: replyText(a1), unread: true},
+    {...you, text: q2.text, unread: false}, {...model, text: a2.text, line: replyText(a2), unread: false},
+  ]);
+  assert.ok(turnRows(page.turns, 0, "x", "a model").every((row) => !row.unread));
+  // A question that waits has the row of its reply, empty, with the line given.
+  assert.deepEqual(turnRows([q1, a1, q2], 2, "replying", "a model").slice(2),
+    [{...you, text: q2.text, unread: false}, {...model, text: "", line: "replying", unread: false}]);
+  assert.deepEqual(turnRows([q1], 0, "", "a model").map((row) => row.role), ["user", "assistant"]);
+  assert.deepEqual(turnRows([], 0, "x", "a model"), []);
+});
+
+test("the line in the place of a reply that has not come", () => {
+  assert.equal(waitingText("replying", true), "replying");
+  assert.equal(waitingText("done", true), "replying", "the status comes after the reply's first event");
+  assert.equal(waitingText("replying", false), "replying on another page: the text shows here once it ends");
+  assert.equal(waitingText("done", false), "no reply: Again draws one");
+});
+
+test("the last reply of a conversation, and the seed after it", () => {
+  const [q1, a1, q2, a2] = page.turns;
+  for (const [turns, last, seed] of [
+    [[], undefined, 1], [[q1], undefined, 1], [[q1, a1], a1.reply, 8], [[q1, a1, q2], a1.reply, 8], [[q1, a1, q2, a2], a2.reply, 9],
+  ]) {
+    assert.deepEqual(lastReply(turns), last, `${turns.length} turns`);
+    assert.equal(nextSeed(turns), seed, `${turns.length} turns`);
+  }
+});
+
+test("the line on the window", () => {
+  assert.equal(windowText(1024, undefined),
+    "The model reads a window of 1,024 tokens, which what was said, the question and the reply share.");
+  assert.equal(windowText(1024, {new: 33, held: 390, dropped: 2}),
+    "Before its last reply the model read 423 tokens, 33 of them new, which left the reply 601 of its window of 1,024.");
+  assert.equal(windowText(4096, {new: 1100, held: 0, dropped: 0}),
+    "Before its last reply the model read 1,100 tokens, 1,100 of them new, which left the reply 2,996 of its window of 4,096.");
+});
+
+test("the page follows a reply from the end of the box, and not once the user has scrolled up", () => {
+  const box = (scrollTop) => ({scrollTop, clientHeight: 400, scrollHeight: 1000});
+  for (const [last, top, want] of [
+    [600, 600, true], [600, 599.5, true], [600, 599, true], [600, 598, false], [600, 560, false], [600, 0, false], // up
+    [500, 535, false], [500, 536, true], [500, 590, true], [598, 600, true], [0, 300, false], // down
+    [590, 590, false],
+  ]) {
+    assert.equal(atEnd(box(top), last), want, `from ${last} to ${top} of 600`);
+  }
+  assert.equal(atEnd({scrollTop: 0, clientHeight: 400, scrollHeight: 400}, 200), true, "a box that no longer scrolls");
 });

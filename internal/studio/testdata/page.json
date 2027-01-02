@@ -1277,5 +1277,56 @@
       "mean": 2.1458333333333335,
       "bits": 3.095783108574234
     }
-  }
+  },
+  "turns": [
+    {
+      "role": "user",
+      "text": "What is a prime?\n\u003cimg src=x onerror=alert(1)\u003e",
+      "tokens": 21
+    },
+    {
+      "role": "assistant",
+      "text": "A number, **zażółć** 🙂.",
+      "tokens": 999,
+      "reply": {
+        "new": 25,
+        "held": 0,
+        "dropped": 0,
+        "seed": 7,
+        "end": "open",
+        "first": 0.034,
+        "perSec": 50.6
+      }
+    },
+    {
+      "role": "user",
+      "text": "And \u003c|end|\u003e?",
+      "tokens": 6
+    },
+    {
+      "role": "assistant",
+      "text": "No\n\nevent: end\ndata: {}",
+      "tokens": 1,
+      "reply": {
+        "new": 12,
+        "held": 1,
+        "dropped": 2,
+        "seed": 8,
+        "end": "end of turn",
+        "first": 0.028,
+        "perSec": 0
+      }
+    }
+  ],
+  "streams": {
+    "error": "event: start\ndata: {\"new\":12,\"held\":1,\"dropped\":2}\n\nevent: error\ndata: {\"error\":\"a reply: the logits are not finite\"}\n\n",
+    "reply": "event: start\ndata: {\"new\":12,\"held\":1,\"dropped\":2}\n\nevent: text\ndata: {\"text\":\"No\"}\n\nevent: text\ndata: {\"text\":\"\\n\\nevent: end\\n\"}\n\nevent: text\ndata: {\"text\":\"zażółć 🙂 \\u2028\"}\n\nevent: end\ndata: {\"role\":\"assistant\",\"text\":\"No\\n\\nevent: end\\ndata: {}\",\"tokens\":1,\"reply\":{\"new\":12,\"held\":1,\"dropped\":2,\"seed\":8,\"end\":\"end of turn\",\"first\":0.028,\"perSec\":0}}\n\n"
+  },
+  "ends": [
+    "open",
+    "end of turn",
+    "end of text",
+    "role token",
+    "halted"
+  ]
 }
