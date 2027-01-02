@@ -223,8 +223,9 @@
        loaded, which app.js writes, and what holds of every chat model. -->
   <div id="chat-intro">
     <p id="chat-model"></p>
-    <p>Take nothing that a chat model says here for true: of 52 replies of phase 12's final model, fluent as they are, 2
-      had their facts right.</p>
+    <p>Take nothing that a chat model says here for true, fluent as it is. In ten conversations with phase 12's final
+      model, 24 of the 30 questions had an answer that can be checked, and no reply got it right. Nor is it who it
+      says it is: asked 60 times, that model spoke as a person in 28 replies.</p>
     <p>The model reads what was said before, as far as its window goes, and the last exchange leaks into the next
       reply. So a question on another subject is better asked after New, which empties the conversation.</p>
   </div>
@@ -902,9 +903,16 @@
       tab is for those. What a fine-tune of GPT-2 writes is marked as GPT-2's, as OpenAI asks.</p>
     <p>Phase 12's final model, <code>final</code>, is GPT-2 trained on 3,253 conversations. They taught it the form of a
       reply, not facts, which it
-      <a href="https://en.wikipedia.org/wiki/Hallucination_(artificial_intelligence)" target="_blank">makes up</a>: of
-      52 replies graded, 34 passed for their topic, their English and their coherence, and 2 had their facts right.
-      Step 10 of <code>tasks/12-finetune.md</code>. The numbers below are that model's.</p>
+      <a href="https://en.wikipedia.org/wiki/Hallucination_(artificial_intelligence)" target="_blank">makes up</a>. In
+      ten conversations of three questions each, 11 of its 30 replies passed for their topic, their English and their
+      coherence. Of the 24 questions whose answer can be checked, it got none right. It makes little use of what was
+      said before: of the 20 replies to a second or a third question, 3 used it rightly, 14 were about it, and 3
+      ignored it. Told a name, the model could not say it at the next question.</p>
+    <p>Asked 60 times who it is or who made it, the same model spoke as a person in 28 replies, as an assistant or a
+      program in 4, and never as Open Assistant, which 69 of its conversations name. It is a program, whatever it
+      says. Its reply to a greeting ended by itself 37 times of 40. In conversations of four questions, 95% of the
+      first replies did, and 87, 90 and 88% of the second, third and fourth. The others ran until their room was gone.
+      Steps 4 and 8 of <code>tasks/13-conversation.md</code>. The numbers below are that model's too.</p>
     <p>A model has no memory between two replies. At every question it reads the conversation again, in the
       template of its training, from its first turn on, as far as its
       <a href="https://en.wikipedia.org/wiki/Context_window" target="_blank">window</a> goes. GPT-2's is 1,024 tokens,

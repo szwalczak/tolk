@@ -334,14 +334,13 @@ func talkReplies(t *testing.T, path string, f *final, l chat.Limits, s nn.Sample
 	return rf
 }
 
-// turnsOf returns, of the replies rs to conversations of depthTurns turns each
-// (talkReplies), those at the turns lo to hi − 1, counted from 0, in their
-// order.
-func turnsOf(rs []fileReply, lo, hi int) []fileReply {
-	var out []fileReply
-	for i, r := range rs {
-		if j := i % depthTurns; lo <= j && j < hi {
-			out = append(out, r)
+// turnsOf returns, of xs, one for each reply to conversations of turns turns each
+// (talkReplies), those of the turns lo to hi − 1, counted from 0, in their order.
+func turnsOf[T any](xs []T, turns, lo, hi int) []T {
+	var out []T
+	for i, x := range xs {
+		if j := i % turns; lo <= j && j < hi {
+			out = append(out, x)
 		}
 	}
 	return out
@@ -386,7 +385,7 @@ func TestDepth(t *testing.T) {
 	}
 	lines := []string{fmt.Sprintf("turn   ended            within %d ids    room: mean  least   ids: mean   ended by", l.Last)}
 	for _, turns := range [][2]int{{0, 1}, {1, 2}, {2, 3}, {3, 4}, {1, 4}} {
-		rs := turnsOf(rf.Replies, turns[0], turns[1])
+		rs := turnsOf(rf.Replies, depthTurns, turns[0], turns[1])
 		var rooms, ids []float64
 		stops := map[string]int{}
 		for _, r := range rs {
@@ -399,13 +398,13 @@ func TestDepth(t *testing.T) {
 	t.Logf("%d replies drawn in %v:\n%s", len(rf.Replies), rf.took(), strings.Join(lines, "\n"))
 
 	soon := endedWithin(rf.Replies, l.Last)
-	later := stopShares(turnsOf(soon, 1, depthTurns))
+	later := stopShares(turnsOf(soon, depthTurns, 1, depthTurns))
 	against := func(name string, base []fileReply) {
 		d := scaling.Compare(stopShares(base), later)
 		t.Logf("ended within %d ids, turns 2 to %d against %s, %s: %+.1f points, SE %.1f, 95%% interval [%+.1f, %+.1f]",
 			l.Last, depthTurns, name, percent(base), 100*d.Mean, 100*d.SE, 100*d.Lo, 100*d.Hi)
 	}
-	against("turn 1", turnsOf(soon, 0, 1))
+	against("turn 1", turnsOf(soon, depthTurns, 0, 1))
 	old, ok, err := readReplies(filepath.Join(finalDir, "stops-final.json"), finalCkpt, pickedSampler, tasksOf(f.tmpl, ps, stopSeeds))
 	if err != nil {
 		t.Fatal(err)

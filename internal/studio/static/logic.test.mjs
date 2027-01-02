@@ -600,6 +600,7 @@ test("the model that replies is the one loaded: GPT-2 is named for its fine-tune
   const html = read("./index.html"), intro = html.slice(html.indexOf('<div id="chat-intro">'), html.indexOf('<div id="turns"'));
   assert.match(intro, /<p id="chat-model"><\/p>/);
   assert.doesNotMatch(intro, /GPT/);
+  assert.match(intro, /phase 12's final\s+model/, "the numbers are said to be of one model");
 });
 
 test("the rows of a conversation: who wrote each turn, its text as it is, and the turns no longer read", () => {

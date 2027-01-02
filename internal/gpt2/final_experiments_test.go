@@ -769,13 +769,13 @@ func (g grade) passes(stopped bool) bool {
 	return stopped && g.topic >= 2 && g.english >= 2 && g.coherent >= 2
 }
 
-// readGrades returns the grades of the labels 1 to n that r holds, grades[l−1]
-// the label l's: a line "label topic english coherent correct" each, in any
-// order, a # starting a comment, blank lines skipped. It is an error if a line
-// does not parse, a grade lies outside 1 to 3, correct is not yes, no or
-// unclear, a label lies outside 1 to n or comes twice, or one is missing.
-func readGrades(r io.Reader, n int) ([]grade, error) {
-	gs, got := make([]grade, n), make([]bool, n)
+// readLabels returns what a person wrote of the labels 1 to n in r, the label l's
+// at l − 1: a line "label field …" each, in any order, a # starting a comment,
+// blank lines skipped, whose fields after the label parse reads. It is an error if
+// a label does not parse, lies outside 1 to n, comes twice or is missing, or if
+// parse refuses its fields.
+func readLabels[T any](r io.Reader, n int, parse func(label int, fields []string) (T, error)) ([]T, error) {
+	xs, got := make([]T, n), make([]bool, n)
 	s := bufio.NewScanner(r)
 	for line := 1; s.Scan(); line++ {
 		text, _, _ := strings.Cut(s.Text(), "#")
@@ -783,44 +783,109 @@ func readGrades(r io.Reader, n int) ([]grade, error) {
 		if len(fields) == 0 {
 			continue
 		}
-		if len(fields) != 5 {
-			return nil, fmt.Errorf("line %d: %d fields, want label topic english coherent correct", line, len(fields))
-		}
-		var nums [4]int
-		for i := range nums {
-			x, err := strconv.Atoi(fields[i])
-			if err != nil {
-				return nil, fmt.Errorf("line %d: %w", line, err)
-			}
-			nums[i] = x
-		}
-		label, g := nums[0], grade{nums[1], nums[2], nums[3], fields[4]}
+		label, err := strconv.Atoi(fields[0])
 		switch {
+		case err != nil:
 		case label < 1 || label > n:
-			return nil, fmt.Errorf("line %d: label %d, want 1 to %d", line, label, n)
+			err = fmt.Errorf("label %d, want 1 to %d", label, n)
 		case got[label-1]:
-			return nil, fmt.Errorf("line %d: label %d graded twice", line, label)
-		case min(g.topic, g.english, g.coherent) < 1 || max(g.topic, g.english, g.coherent) > 3:
-			return nil, fmt.Errorf("line %d: grades %d %d %d, want 1 to 3", line, g.topic, g.english, g.coherent)
-		case g.correct != "yes" && g.correct != "no" && g.correct != "unclear":
-			return nil, fmt.Errorf("line %d: correct %q, want yes, no or unclear", line, g.correct)
+			err = fmt.Errorf("label %d comes twice", label)
+		default:
+			got[label-1] = true
+			xs[label-1], err = parse(label, fields[1:])
 		}
-		gs[label-1], got[label-1] = g, true
+		if err != nil {
+			return nil, fmt.Errorf("line %d: %w", line, err)
+		}
 	}
 	if err := s.Err(); err != nil {
 		return nil, err
 	}
 	if i := slices.Index(got, false); i >= 0 {
-		return nil, fmt.Errorf("label %d is not graded", i+1)
+		return nil, fmt.Errorf("label %d is missing", i+1)
 	}
-	return gs, nil
+	return xs, nil
 }
 
-// gradeSum sums the grades of a model's replies to a set of prompts.
+// written returns what a person wrote of the labels 1 to n, n ≥ 1, in the file at
+// path, which read reads, or nil if the file is not there: then it logs what the
+// file is to hold. It fails t with the errors of opening it and of read.
+func written[T any](t *testing.T, path, what string, n int, read func(r io.Reader, n int) ([]T, error)) []T {
+	t.Helper()
+	f, err := os.Open(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		t.Logf("%s is not there: it is to hold %s", path, what)
+		return nil
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	xs, err := read(f, n)
+	if err != nil {
+		t.Fatalf("%s: %v", path, err)
+	}
+	return xs
+}
+
+// parseGrade returns the grade that the fields "topic english coherent correct"
+// give. It is an error if there are not four, a grade is not 1 to 3, or correct is
+// not yes, no or unclear.
+func parseGrade(fields []string) (grade, error) {
+	if len(fields) != 4 {
+		return grade{}, fmt.Errorf("%d fields, want topic english coherent correct", len(fields))
+	}
+	g := grade{correct: fields[3]}
+	for i, to := range []*int{&g.topic, &g.english, &g.coherent} {
+		var err error
+		if *to, err = parseScore(fields[i]); err != nil {
+			return grade{}, err
+		}
+	}
+	if g.correct != "yes" && g.correct != "no" && g.correct != "unclear" {
+		return grade{}, fmt.Errorf("correct %q, want yes, no or unclear", g.correct)
+	}
+	return g, nil
+}
+
+// parseScore returns the score 1, 2 or 3 that s is, or an error.
+func parseScore(s string) (int, error) {
+	x, err := strconv.Atoi(s)
+	if err != nil || x < 1 || x > 3 {
+		return 0, fmt.Errorf("the grade %q, want 1 to 3", s)
+	}
+	return x, nil
+}
+
+// readGrades returns the grades of the labels 1 to n that r holds, grades[l−1]
+// the label l's: a line "label topic english coherent correct" each
+// (readLabels, parseGrade).
+func readGrades(r io.Reader, n int) ([]grade, error) {
+	return readLabels(r, n, func(_ int, fields []string) (grade, error) { return parseGrade(fields) })
+}
+
+// gradeSum sums the grades of a list of replies: those of a model to a set of
+// prompts.
 type gradeSum struct {
 	replies, stopped, passed int
 	topic, english, coherent int
 	correct                  map[string]int
+}
+
+// add counts one more reply, its grades g, and whether it stopped.
+func (s *gradeSum) add(g grade, stopped bool) {
+	s.replies++
+	if stopped {
+		s.stopped++
+	}
+	if g.passes(stopped) {
+		s.passed++
+	}
+	s.topic, s.english, s.coherent = s.topic+g.topic, s.english+g.english, s.coherent+g.coherent
+	if s.correct == nil {
+		s.correct = map[string]int{}
+	}
+	s.correct[g.correct]++
 }
 
 // gradeSums returns the sums of grades, by key's model and set, and by the
@@ -828,22 +893,13 @@ type gradeSum struct {
 func gradeSums(key []keyEntry, grades []grade) map[[2]string]*gradeSum {
 	sums := map[[2]string]*gradeSum{}
 	for i, k := range key {
-		g := grades[i]
 		for _, set := range []string{k.Set, "all"} {
 			s := sums[[2]string{k.Model, set}]
 			if s == nil {
-				s = &gradeSum{correct: map[string]int{}}
+				s = &gradeSum{}
 				sums[[2]string{k.Model, set}] = s
 			}
-			s.replies++
-			if k.Stopped {
-				s.stopped++
-			}
-			if g.passes(k.Stopped) {
-				s.passed++
-			}
-			s.topic, s.english, s.coherent = s.topic+g.topic, s.english+g.english, s.coherent+g.coherent
-			s.correct[g.correct]++
+			s.add(grades[i], k.Stopped)
 		}
 	}
 	return sums
@@ -1054,19 +1110,10 @@ func TestFinalGrades(t *testing.T) {
 	}
 	writeJSON(t, filepath.Join(finalDir, "key.json"), key)
 
-	path := filepath.Join(finalDir, "grades.txt")
-	file, err := os.Open(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		t.Logf("%d replies in %s, its key in key.json: grade them into %s without reading the key", len(key), filepath.Join(finalDir, "blind.txt"), path)
+	grades := written(t, filepath.Join(finalDir, "grades.txt"),
+		fmt.Sprintf("the grades of the %d replies of blind.txt, graded without reading its key, key.json", len(key)), len(key), readGrades)
+	if grades == nil {
 		return
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer file.Close()
-	grades, err := readGrades(file, len(key))
-	if err != nil {
-		t.Fatalf("%s: %v", path, err)
 	}
 	sums := gradeSums(key, grades)
 	lines := []string{"model  set    replies  stopped  pass  on topic  English  coherent  correct: yes  no  unclear"}

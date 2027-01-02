@@ -333,14 +333,14 @@ func TestEndedWithin(t *testing.T) {
 		r(0, 255, true), r(1, 256, true), r(2, 10, false), r(3, 0, true),
 		r(1, 1, true), r(2, 255, true), r(3, 300, true), r(0, 20, true),
 	}
-	if got := turnsOf(rs, 1, 3); !slices.Equal(got, []fileReply{rs[1], rs[2], rs[5], rs[6]}) {
+	if got := turnsOf(rs, depthTurns, 1, 3); !slices.Equal(got, []fileReply{rs[1], rs[2], rs[5], rs[6]}) {
 		t.Errorf("turnsOf 2 and 3 = %v", got)
 	}
 	soon := endedWithin(rs, 256)
 	if got := stopShares(soon); !slices.Equal(got, []float64{1, 0.5, 0.5, 0.5}) {
 		t.Errorf("the shares within 256 ids = %v, want [1 0.5 0.5 0.5]", got)
 	}
-	if got := stopShares(turnsOf(soon, 1, 2)); !slices.Equal(got, []float64{0, 1}) {
+	if got := stopShares(turnsOf(soon, depthTurns, 1, 2)); !slices.Equal(got, []float64{0, 1}) {
 		t.Errorf("the shares within 256 ids at turn 2 = %v, want prompt 1's 0 and prompt 2's 1", got)
 	}
 	if got := stopShares(rs); !slices.Equal(got, []float64{1, 1, 0.5, 1}) { // and rs is as it was
