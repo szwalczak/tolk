@@ -78,28 +78,41 @@ func jsonOf(t *testing.T, v any) string {
 	return string(b)
 }
 
-// nextStatus reads the next event of a stream of /api/events from sc: an
-// event "status" whose data is a Status in JSON. It returns io.EOF at the
-// end of the stream.
-func nextStatus(sc *bufio.Scanner) (Status, error) {
-	var name, data string
+// nextEvent reads the next event of a stream of the API from sc, its name and
+// its data. It returns io.EOF at the end of the stream.
+func nextEvent(sc *bufio.Scanner) (name, data string, err error) {
 	for sc.Scan() {
 		switch line := sc.Text(); {
-		case line == "" && name == "status":
-			var st Status
-			return st, json.Unmarshal([]byte(data), &st)
+		case line == "" && name != "":
+			return name, data, nil
 		case strings.HasPrefix(line, "event: "):
 			name = strings.TrimPrefix(line, "event: ")
 		case strings.HasPrefix(line, "data: "):
 			data += strings.TrimPrefix(line, "data: ")
 		default:
-			return Status{}, fmt.Errorf("line %q in an event %q", line, name)
+			return "", "", fmt.Errorf("line %q in an event %q", line, name)
 		}
 	}
 	if err := sc.Err(); err != nil {
+		return "", "", err
+	}
+	return "", "", io.EOF
+}
+
+// nextStatus reads the next event of a stream of /api/events from sc: an
+// event "status" whose data is a Status in JSON. It returns io.EOF at the
+// end of the stream.
+func nextStatus(sc *bufio.Scanner) (Status, error) {
+	name, data, err := nextEvent(sc)
+	if err != nil {
 		return Status{}, err
 	}
-	return Status{}, io.EOF
+	if name != "status" {
+		return Status{}, fmt.Errorf("an event %q, want a status", name)
+	}
+	var st Status
+	err = json.Unmarshal([]byte(data), &st)
+	return st, err
 }
 
 // follow opens the stream of /api/events of srv until ctx ends, and returns
@@ -979,6 +992,13 @@ func watched(t *testing.T, srv *httptest.Server, r recipe.Recipe) (st Status, ev
 	return st, events, charts
 }
 
+// median returns the median of xs, the mean of the two in the middle for an
+// even number of them.
+func median(xs []float64) float64 {
+	xs = slices.Sorted(slices.Values(xs))
+	return (xs[(len(xs)-1)/2] + xs[len(xs)/2]) / 2
+}
+
 // TestWatching is the experiment of done-when 3, what watching costs (design
 // note 1). Phase 5's recipe trains for 3,000 steps 5 times through the
 // studio, watched as the page watches it, alternating with 5 runs of Train
@@ -1019,7 +1039,6 @@ func TestWatching(t *testing.T) {
 		t.Logf("run %d: Train %.1f steps/s, the studio %.1f (%d events, %d charts; evaluating %.1f%%)",
 			i, direct[i], studio[i], events, charts, 100*st.Evaluating)
 	}
-	median := func(xs []float64) float64 { return slices.Sorted(slices.Values(xs))[len(xs)/2] }
 	t.Logf("medians: Train %.1f steps/s, the studio %.1f, %+.2f%%; evaluating %.1f%% of the studio's run",
 		median(direct), median(studio), 100*(median(studio)/median(direct)-1), 100*median(evaluating))
 

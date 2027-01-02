@@ -279,6 +279,7 @@ LLM_LONG=1 go test -v -run 'TestHistory$' ./internal/gpt2  # what the exchange b
 LLM_LONG=1 go test -v -timeout 0 -run 'TestDepth$' ./internal/gpt2  # how often a reply ends at each turn: 60 questions in 60 conversations of four turns; files in checkpoints/phase13/history/ (phase 13 step 4, about 12 min, 8.5 GB; seconds once they are there)
 go test -v -run 'Say|Repl|Talk|SlowReader|CloseAs|EventJSON' ./internal/studio  # the studio's conversation on a small fine-tune: against a Talk on the model itself, each way that a reply ends from outside, every action refused meanwhile, the routes and their stream, a race (phase 13 step 5, about 3 s)
 curl -N -H 'Content-Type: application/json' -d '{"text":"What is a prime?","seed":1,"topp":0.95}' 127.0.0.1:8080/api/chat/say  # one turn with the chat model that the studio has loaded, its events as they come (phase 13 step 5)
+LLM_LONG=1 go test -v -timeout 20m -run 'TestReplyTime$' ./internal/studio  # the wait for the first text of the final model's reply through HTTP, and its ids a second, by the kind of turn: at once, after a pause, recomputed; alone on the machine (phase 13 step 7, about 8 min, up to 8.5 GB)
 GOMAXPROCS=1 go run ./cmd/train -cpuprofile cpu.prof -memprofile mem.prof  # the profiles of a run; on macOS read on one core (D1 of tasks/08-tinystories.md)
 go tool pprof cpu.prof
 ```

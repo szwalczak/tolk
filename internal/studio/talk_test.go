@@ -1,6 +1,7 @@
 package studio
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -853,9 +854,10 @@ func TestEventJSON(t *testing.T) {
 	}
 }
 
-// TestReplyOverHTTP (D7): through a real server, a POST of /api/chat/stop ends
-// the reply of another request, whose stream ends with the reply halted; and a
-// client that goes away ends its own.
+// TestReplyOverHTTP (D7): through a real server, the reply's first text comes to
+// its client while the reply is drawn, not at its end; a POST of /api/chat/stop
+// ends the reply of another request, whose stream ends with the reply halted;
+// and a client that goes away ends its own.
 func TestReplyOverHTTP(t *testing.T) {
 	for _, name := range []string{"stop", "the client gone"} {
 		t.Run(name, func(t *testing.T) {
@@ -863,7 +865,8 @@ func TestReplyOverHTTP(t *testing.T) {
 			ctx, leave := context.WithCancel(t.Context())
 			defer leave()
 			ended := make(chan struct{}) // the request, for the server
-			var stream []byte
+			came := make(chan struct{})  // the first text, to the client
+			var stream strings.Builder
 			release, answer := midReply(t, s, ctx, func(hook context.Context) error {
 				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					context.AfterFunc(r.Context(), func() { close(ended) })
@@ -882,9 +885,21 @@ func TestReplyOverHTTP(t *testing.T) {
 					return err
 				}
 				defer res.Body.Close()
-				stream, err = io.ReadAll(res.Body)
+				sc := bufio.NewScanner(io.TeeReader(res.Body, &stream))
+				for _, want := range []string{"start", "text"} {
+					if name, data, err := nextEvent(sc); err != nil || name != want {
+						return fmt.Errorf("an event %q of %s (%v), want %s", name, data, err, want)
+					}
+				}
+				close(came)
+				_, err = io.Copy(&stream, res.Body)
 				return err
 			})
+			select {
+			case <-came:
+			case <-time.After(timeout):
+				t.Error("the reply is held after its first id, and its client has no text yet")
+			}
 			var want error
 			if name == "stop" {
 				srv := serve(t, s)
@@ -908,8 +923,8 @@ func TestReplyOverHTTP(t *testing.T) {
 			if len(turns) != 2 || turns[1].Reply.End != "halted" || turns[1].Tokens > longReply/2 {
 				t.Fatalf("the conversation %s, want a reply halted soon after its first id", untimed(t, turns))
 			}
-			if end := "event: end\ndata: " + jsonOf(t, turns[1]) + "\n\n"; want == nil && !strings.HasSuffix(string(stream), end) {
-				t.Errorf("the stream %q, want it to end with the reply halted, %q", stream, end)
+			if end := "event: end\ndata: " + jsonOf(t, turns[1]) + "\n\n"; want == nil && !strings.HasSuffix(stream.String(), end) {
+				t.Errorf("the stream %q, want it to end with the reply halted, %q", &stream, end)
 			}
 		})
 	}
